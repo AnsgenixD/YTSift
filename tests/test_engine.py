@@ -157,6 +157,27 @@ class YtSiftEngineTests(unittest.TestCase):
         self.assertGreater(fb[0]["bm25_score"], 0.0)
         self.assertEqual(int(fb[0]["start_sec"]), 92)
 
+    def test_webvtt_parser_for_invidious_caption_fallback(self) -> None:
+        from ytsift.fetch import _parse_webvtt
+
+        sample_vtt = "\n".join([
+            "WEBVTT",
+            "",
+            "00:00:01.000 --> 00:00:04.500",
+            "Hello <c>world</c>",
+            "",
+            "00:00:04.500 --> 00:00:06.000",
+            "Hello world",
+            "",
+            "00:01:02.250 --> 00:01:05.000",
+            "Second cue",
+        ])
+        parsed = _parse_webvtt(sample_vtt)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["text"], "Hello world")
+        self.assertAlmostEqual(parsed[0]["start"], 1.0)
+        self.assertAlmostEqual(parsed[1]["start"], 62.25)
+
 
 if __name__ == "__main__":
     unittest.main()
