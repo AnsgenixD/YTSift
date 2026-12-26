@@ -121,6 +121,41 @@ class YtSiftEngineTests(unittest.TestCase):
         fb = engine._rank_metadata_fallback("risc vs cisc architecture", blocked)
         self.assertEqual(fb[0]["video_id"], "b1")
         self.assertEqual(fb[0]["match_source"], "metadata_fallback")
+        self.assertGreater(fb[0]["bm25_score"], 0.0)
+
+    def test_non_english_spoken_filter(self) -> None:
+        self.assertTrue(engine._looks_non_english_spoken("JavaScript Tutorial in Hindi #3"))
+        self.assertTrue(engine._looks_non_english_spoken("Var Let Const | Hindi / Urdu"))
+        self.assertTrue(engine._looks_non_english_spoken("सीखें JavaScript"))
+        self.assertTrue(engine._looks_non_english_spoken("Learn Async", "Full tutorial explained in Hindi for beginners"))
+        self.assertFalse(engine._looks_non_english_spoken("JavaScript Tutorial for Beginners", "Learn var, let, and const"))
+
+    def test_fallback_promo_stripping_and_chapters(self) -> None:
+        raw_desc = "\n".join([
+            "83% OFF - LIMITED TIME ONLY! https://example.com/sale",
+            "Follow me on Instagram: @someone",
+            "Subscribe to the channel for more tutorials!",
+            "00:00 Intro",
+            "01:32 Block Scope with let and const",
+            "05:10 Hoisting explained clearly",
+            "This lesson explains JavaScript scoping and temporal dead zone.",
+        ])
+        ch = engine._find_best_chapter(raw_desc, ["block", "scope", "const"])
+        self.assertEqual(ch, (92, "Block Scope with let and const"))
+
+        cleaned = engine._clean_description_excerpt(raw_desc)
+        self.assertNotIn("83% OFF", cleaned)
+        self.assertNotIn("Instagram", cleaned)
+        self.assertNotIn("Subscribe", cleaned)
+        self.assertIn("temporal dead zone", cleaned)
+
+        # Single-row pool where BM25 IDF would normally return 0.0
+        fb = engine._rank_metadata_fallback(
+            "javascript block scope const",
+            [{"id": "c1", "title": "JavaScript Block Scope", "description": raw_desc, "channel": "Dev", "views": 90000, "upload_date": 1730000000}],
+        )
+        self.assertGreater(fb[0]["bm25_score"], 0.0)
+        self.assertEqual(int(fb[0]["start_sec"]), 92)
 
 
 if __name__ == "__main__":

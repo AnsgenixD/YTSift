@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import subprocess
@@ -329,6 +330,8 @@ async def _fetch_one(
     vid_start = time.perf_counter()
     try:
         async with sem:
+            # Small jitter prevents a thundering herd of simultaneous requests on one IP
+            await asyncio.sleep(random.uniform(0.05, 0.20))
             vid_start = time.perf_counter()
             transcript, lang = await asyncio.wait_for(
                 asyncio.to_thread(fetch_transcript_api, video["id"]),
@@ -444,7 +447,7 @@ def score_blend_results(
     recency_tau_days: float = 365.0,
     missing_ts_recency: float = 0.3,
     view_prior: float = 2500.0,
-    low_view_floor: float = 0.5,
+    low_view_floor: float = 0.2,
     now_ts: float | None = None,
 ) -> list[dict]:
     if not results:
@@ -606,9 +609,100 @@ def select_distinct_moments(
     return selected
 
 
+_NON_EN_AUDIO_RE = re.compile(
+    r"\b("
+    r"in\s+hindi|hindi\s+tutorial|hindi\s*/\s*urdu|urdu\s*/\s*hindi|in\s+urdu|"
+    r"in\s+tamil|in\s+telugu|in\s+bengali|in\s+bangla|in\s+malayalam|"
+    r"in\s+kannada|in\s+marathi|in\s+gujarati|in\s+punjabi|"
+    r"in\s+spanish|en\s+espa[ñn]ol|in\s+french|in\s+german|in\s+arabic|"
+    r"in\s+portuguese|in\s+russian|in\s+japanese|in\s+korean"
+    r")\b|\[\s*hindi\s*\]|\(\s*hindi\s*\)",
+    re.IGNORECASE,
+)
+
+# Non-Latin scripts strongly indicating non-English audio when present in a video title
+_NON_LATIN_SCRIPT_RE = re.compile(r"[\u0900-\u0DFF\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]")
+
+_PROMO_LINE_RE = re.compile(
+    r"(https?://\S+|www\.\S+|@\w+|"
+    r"\b(instagram|twitter|facebook|discord|telegram|linkedin|tiktok|patreon|udemy|coursera|"
+    r"coupon|discount|limited\s+time|use\s+code|affiliate|sponsor|subscribe|follow\s+me|"
+    r"like\s+and\s+share|check\s+out|join\s+my|buy\s+me\s+a\s+coffee|%\s*off)\b)",
+    re.IGNORECASE,
+)
+
+_CHAPTER_RE = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—:|]?\s*(.+?)\s*$")
+
+
+def _looks_non_english_spoken(title: str = "", description: str = "", channel: str = "") -> bool:
+    """Detect non-English-spoken lectures that carry English subtitles/captions."""
+    title_str = title or ""
+    if _NON_LATIN_SCRIPT_RE.search(title_str):
+        return True
+    if _NON_EN_AUDIO_RE.search(title_str):
+        return True
+    # Check first ~250 chars of description for explicit "explained in Hindi" tags
+    desc_head = (description or "")[:250]
+    if _NON_EN_AUDIO_RE.search(desc_head):
+        return True
+    return False
+
+
+def _query_tokens(query: str) -> list[str]:
+    all_tokens = re.findall(r"\w+", query.lower(), flags=re.UNICODE)
+    tokens = [t for t in all_tokens if len(t) > 1 and t not in STOPWORDS]
+    return tokens or all_tokens
+
+
+def _find_best_chapter(description: str, query_tokens: list[str]) -> tuple[int, str] | None:
+    """Parse YouTube chapter timestamps (e.g. `01:23 Block Scope`) and return best matching chapter."""
+    if not description or not query_tokens:
+        return None
+    best_score = 0
+    best: tuple[int, str] | None = None
+    for line in description.splitlines():
+        m = _CHAPTER_RE.match(line)
+        if not m:
+            continue
+        hours = int(m.group(1) or 0)
+        mins = int(m.group(2))
+        secs = int(m.group(3))
+        label = m.group(4).strip()
+        if not label or mins >= 60 or secs >= 60:
+            continue
+        label_lower = label.lower()
+        hits = sum(1 for t in query_tokens if t in label_lower)
+        if hits > best_score:
+            best_score = hits
+            best = (hours * 3600 + mins * 60 + secs, label)
+    return best
+
+
+def _clean_description_excerpt(description: str, fallback: str = "") -> str:
+    """Strip URLs, social handles, and coupon/promo boilerplate from fallback descriptions."""
+    if not description:
+        return fallback.strip()
+    clean_lines: list[str] = []
+    for raw_line in description.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _PROMO_LINE_RE.search(line):
+            continue
+        if _CHAPTER_RE.match(line):
+            continue
+        # Skip divider lines like "-----------"
+        if len(re.sub(r"[^A-Za-z0-9]", "", line)) < 3:
+            continue
+        clean_lines.append(line)
+    cleaned = " ".join(clean_lines).strip()
+    return cleaned if cleaned else fallback.strip()
+
+
 def _rank_metadata_fallback(query: str, blocked_videos: list[dict]) -> list[dict]:
     """Pipeline A fallback for videos whose transcripts hit transient IpBlocked / timeout."""
     fts_query = build_fts5_or_query(query)
+    q_tokens = _query_tokens(query)
     if not blocked_videos or not fts_query:
         return []
 
@@ -656,23 +750,45 @@ def _rank_metadata_fallback(query: str, blocked_videos: list[dict]) -> list[dict
     raw_hits = []
     for r in rows:
         meta = by_id[r["video_id"]]
+        title = meta.get("title") or ""
+        desc = meta.get("description") or ""
+        chan = meta.get("channel") or ""
+
+        # BM25 can return 0.0 when the fallback pool is tiny or a token hits every row.
+        # Add a weighted token-coverage floor so real title matches always score positively.
+        bm25_val = float(r["bm25_score"] or 0.0)
+        if q_tokens:
+            title_l = title.lower()
+            body_l = f"{desc} {chan}".lower()
+            title_hits = sum(1 for t in q_tokens if t in title_l)
+            body_hits = sum(1 for t in q_tokens if t in body_l)
+            coverage_score = 3.0 * (title_hits / len(q_tokens)) * 3.0 + (body_hits / len(q_tokens)) * 2.0
+            bm25_val = max(bm25_val, coverage_score)
+
+        # Parse chapter timestamps from description when captions are unavailable
+        best_ch = _find_best_chapter(desc, q_tokens)
+        start_sec = float(best_ch[0]) if best_ch else 0.0
+        clean_desc = _clean_description_excerpt(desc, fallback=title)
+        snip = f"Chapter: {best_ch[1]}" if best_ch else clean_desc
+
         raw_hits.append(
             {
                 "video_id": r["video_id"],
                 "lang": "meta",
-                "title": meta.get("title") or "",
+                "title": title,
                 "views": meta.get("views"),
                 "timestamp": meta.get("upload_date"),
-                "start_sec": 0.0,
-                "end_sec": 0.0,
-                "bm25_score": r["bm25_score"],
-                "matched_snippet": r["desc_snip"] or meta.get("description") or meta.get("title") or "",
+                "start_sec": start_sec,
+                "end_sec": start_sec,
+                "bm25_score": bm25_val,
+                "matched_snippet": snip[:240],
+                "clean_excerpt": clean_desc,
                 "match_source": "metadata_fallback",
             }
         )
 
     blended = score_blend_results(raw_hits)
-    # Apply conservative 0.85 confidence factor so verified transcript hits rank slightly ahead of title-only fallback
+    # Apply conservative 0.85 confidence factor so verified transcript hits rank slightly ahead
     for item in blended:
         item["blend_score"] *= 0.85
     return blended
@@ -732,13 +848,14 @@ async def _search_and_rank_async(
     query: str,
     max_results: int = 12,
     top_k: int = 5,
-    max_concurrency: int = 5,
+    max_concurrency: int = 3,
     fetch_timeout: float = 6.0,
     early_exit_hits: int | None = None,
     window_sec: float | None = 180.0,
     max_excerpt_chars: int = 1800,
     scope_to_search: bool = True,
     lang: str | None = "en",
+    min_views: int = 0,
     use_rrf: bool = False,
     moments_per_video: int = 1,
     use_rerank: bool = False,
@@ -775,6 +892,8 @@ async def _search_and_rank_async(
     arrived: list[dict] = []
     confident_ids: set[str] = set()
     cancelled_early = 0
+    consecutive_blocks = 0
+    circuit_broken = False
 
     try:
         for coro in asyncio.as_completed(tasks):
@@ -783,6 +902,21 @@ async def _search_and_rank_async(
             except asyncio.CancelledError:
                 continue
             arrived.append(v)
+
+            status = str(v.get("fetch_status", ""))
+            if status in ("transient:IpBlocked", "transient:RequestBlocked"):
+                consecutive_blocks += 1
+                if consecutive_blocks >= 2 and not circuit_broken:
+                    # Circuit breaker: stop hammering YouTube once IP throttling is confirmed
+                    circuit_broken = True
+                    _log("Circuit breaker tripped (IpBlocked); routing remaining videos to metadata fallback.", quiet=quiet)
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                            cancelled_early += 1
+                    break
+            elif status == "fetched":
+                consecutive_blocks = 0
 
             if early_exit_hits and v.get("transcript"):
                 partial_chunks = search_transcript_chunks(
@@ -794,7 +928,7 @@ async def _search_and_rank_async(
                 )
                 partial_ranked = score_blend_results(select_distinct_moments(partial_chunks, max_per_video=1))
                 for h in partial_ranked:
-                    if h["blend_score"] >= 0.45 and (h.get("views") or 0) >= 1000:
+                    if h["blend_score"] >= 0.45 and (h.get("views") or 0) >= max(1000, min_views):
                         confident_ids.add(h["video_id"])
                 if len(confident_ids) >= early_exit_hits:
                     for t in tasks:
@@ -804,6 +938,12 @@ async def _search_and_rank_async(
                     break
     finally:
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    # Mark any circuit-broken cancelled videos as transient so metadata fallback picks them up
+    if circuit_broken:
+        for v in videos:
+            if v.get("fetch_status") == "cancelled_early":
+                v["fetch_status"] = "transient:IpBlocked"
 
     fetch_sec = time.perf_counter() - t_fetch0
 
@@ -823,6 +963,21 @@ async def _search_and_rank_async(
     for item in distinct:
         item["match_source"] = "transcript"
 
+    # Strict English-spoken filter: drop videos that have English captions over non-English audio
+    if lang == "en":
+        distinct = [
+            item for item in distinct
+            if not _looks_non_english_spoken(
+                item.get("title") or "",
+                (video_by_id.get(item["video_id"]) or {}).get("description") or "",
+                (video_by_id.get(item["video_id"]) or {}).get("channel") or "",
+            )
+        ]
+
+    # Explicit --min-views filter when requested
+    if min_views > 0:
+        distinct = [item for item in distinct if (item.get("views") or 0) >= min_views]
+
     ranked = score_rrf_results(distinct) if (use_rrf and moments_per_video == 1) else score_blend_results(distinct)
 
     # 4. Pipeline A Resilience Fallback for transiently blocked videos (IpBlocked / timeout / SSL)
@@ -831,17 +986,26 @@ async def _search_and_rank_async(
         if str(v.get("fetch_status", "")).startswith("transient:")
     ]
     if transient_blocked and (len(ranked) < top_k):
-        _log(
-            f"Applying metadata BM25 fallback for {len(transient_blocked)} transiently blocked video(s)...",
-            quiet=quiet,
-        )
-        already_ids = {r["video_id"] for r in ranked}
-        fallback_hits = [
-            f for f in _rank_metadata_fallback(query, transient_blocked)
-            if f["video_id"] not in already_ids
-        ]
-        ranked.extend(fallback_hits)
-        ranked.sort(key=lambda x: x["blend_score"], reverse=True)
+        fb_pool = transient_blocked
+        if lang == "en":
+            fb_pool = [
+                v for v in fb_pool
+                if not _looks_non_english_spoken(v.get("title") or "", v.get("description") or "", v.get("channel") or "")
+            ]
+        if min_views > 0:
+            fb_pool = [v for v in fb_pool if (v.get("views") or 0) >= min_views]
+        if fb_pool:
+            _log(
+                f"Applying metadata BM25 fallback for {len(fb_pool)} transiently blocked video(s)...",
+                quiet=quiet,
+            )
+            already_ids = {r["video_id"] for r in ranked}
+            fallback_hits = [
+                f for f in _rank_metadata_fallback(query, fb_pool)
+                if f["video_id"] not in already_ids
+            ]
+            ranked.extend(fallback_hits)
+            ranked.sort(key=lambda x: x["blend_score"], reverse=True)
 
     # 5. Build ~180s AI/human payload excerpts around best hit timestamps
     stage_candidates = ranked[: max(top_k, 6 if use_rerank else top_k)]
@@ -858,7 +1022,7 @@ async def _search_and_rank_async(
             ctx = get_context_window(vid, mid, window_sec=window_sec, db_path=db_path)
             excerpt = " ".join((s.get("text") or "").strip() for s in ctx).strip()
         else:
-            excerpt = (meta.get("description") or h.get("matched_snippet") or "").strip()
+            excerpt = (h.get("clean_excerpt") or _clean_description_excerpt(meta.get("description") or "", h.get("matched_snippet") or "")).strip()
 
         excerpt = re.sub(r"\s+", " ", excerpt)
         if max_excerpt_chars > 0 and len(excerpt) > max_excerpt_chars:
