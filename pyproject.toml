@@ -1,0 +1,39 @@
+[build-system]
+requires = ["flit_core>=3.8,<4"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "ytsift"
+version = "0.1.0"
+description = "Sift high-signal YouTube videos by ranking full transcripts with SQLite FTS5 BM25 + traction for humans and AI agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [
+    { name = "Anshul Girish Dhavale" },
+]
+requires-python = ">=3.11"
+keywords = ["youtube", "cli", "transcript", "bm25", "sqlite", "fts5", "ai-agent", "search"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Education",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "youtube-transcript-api>=1.0.0",
+    "yt-dlp>=2025.1.1",
+]
+
+[project.optional-dependencies]
+rerank = [
+    "sentence-transformers>=3.0.0",
+    "torch>=2.2.0",
+]
+
+[project.scripts]
+ytsift = "ytsift.cli:main"

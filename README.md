@@ -1,0 +1,143 @@
+# ytsift
+
+Sift high-signal YouTube videos from clickbait and AI slop by ranking **full spoken transcripts** locally with **SQLite FTS5 BM25 + view/recency traction**—built for both terminal users and AI agents on `$PATH`.
+
+Instead of trusting YouTube's engagement-optimized title rankings (which frequently surface low-view AI-generated slideshow uploads, non-English lectures behind English titles, or tutorials teaching deprecated APIs), `ytsift` fetches full video captions concurrently, indexes overlapping timestamped chunks in a local **SQLite FTS5** database (`porter unicode61`), and returns exact `&t=<sec>s` teaching moments plus token-budgeted transcript excerpts.
+
+---
+
+## Why Transcript-Grounded Sifting?
+
+| Problem with Raw YouTube Search | How `ytsift` Fixes It |
+| :--- | :--- |
+| **Keyword-stuffed `<5k`-view AI slop** | Smooth view-confidence prior (`views / (views + 2500)`) gates recency bonuses so brand-new 20-view uploads don't outrank proven explanations. |
+| **Great videos buried by unpolished titles** *(e.g. `8086 \| Push Pop \| Bharat Acharya`)* | Scores what the speaker actually teaches inside the transcript rather than relying on SEO titles. |
+| **Non-English audio behind English titles** | Tags each caption track's language (`en`, `hi`, `bn`, …) and filters FTS5 queries by language prefix (`en%` by default). |
+| **60-minute talks blow up LLM context** | Indexes 100% of the video in SQLite FTS5 (so explanations at minute 25 are still found), then slices only a **~180s window** around the winning `&t=<sec>s` timestamp for the payload. |
+| **YouTube rate limits (`IpBlocked` / slow stalls)** | Concurrent `asyncio` fetcher cuts off stragglers via per-video timeouts, caches transcripts + permanent caption misses locally, and automatically falls back to Title+Description BM25 if caption endpoints are temporarily throttled. |
+
+---
+
+## Architecture
+
+```text
+Query ──► Invidious /api/v1/search (0.5s) ──► fallback: yt-dlp ytsearchN: (1.2s)
+              │
+              ▼
+   Concurrent Fetch (asyncio.as_completed + Semaphore + per-video timeout)
+              │
+              ├── Cache hit? ──────────► SQLite (~/.cache/ytsift/transcripts.db)
+              ├── Live transcript ─────► youtube-transcript-api v1.x ──► overlapping FTS5 chunks
+              └── Transient IpBlocked ─► Metadata BM25 fallback (Title + Description + Channel)
+              │
+              ▼
+   FTS5 Porter BM25 + Traction-Gated Views/Day & Recency (or --rrf / optional --rerank)
+              │
+              ▼
+   stdout: Ranked &t=<sec>s links + ~180s context excerpt (Human cards or --json)
+   stderr: Timing & progress diagnostics (silenced with -q)
+```
+
+---
+
+## Installation
+
+Requires Python 3.11+.
+
+```bash
+git clone <your-repo-url>
+cd ytsift
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+Expose `ytsift` globally on `$PATH` (so humans and AI agents can invoke it from any directory without activating `.venv`):
+
+```bash
+ln -sf "$(pwd)/.venv/bin/ytsift" ~/.local/bin/ytsift
+```
+
+*(Optional)* If you run a local [Invidious](https://invidious.io/) instance (defaults to `http://127.0.0.1:3000`, override via `YTSIFT_INVIDIOUS_URL`), `ytsift` uses it automatically for ~2.4× faster search and falls back seamlessly to `yt-dlp` whenever Invidious is offline.
+
+---
+
+## CLI Usage
+
+### Human Terminal View
+
+```bash
+ytsift "8086 stack operations push pop instructions" -n 3
+```
+
+### AI Agent / `jq` JSON Mode (`stdout` = pure JSON, `stderr` = logs)
+
+```bash
+ytsift "8086 microprocessor architecture BIU EU segmentation" -n 3 --json -q
+```
+
+### Options Reference
+
+| Flag | Default | Description |
+| :--- | :---: | :--- |
+| `-n`, `--top-k` | `5` | Number of ranked videos/moments to return |
+| `-m`, `--max-results` | `12` | Candidate search results to inspect |
+| `--json` | `False` | Emit structured JSON to `stdout` for AI agents / shell pipes |
+| `-q`, `--quiet` | `False` | Silence `stderr` progress and timing logs |
+| `--window-sec` | `180` | Transcript excerpt window (seconds) centered on best hit (`0` = full transcript) |
+| `--max-chars` | `1800` | Max characters per returned excerpt (`0` = uncapped) |
+| `--moments` | `1` | Max distinct timestamped moments (`>=90s` apart) per video (`2` for long lectures/talks) |
+| `--early-exit` | `None` | Cancel slow remaining fetches once `HITS` high-confidence matches arrive |
+| `--timeout` | `6.0` | Per-video transcript fetch timeout in seconds |
+| `--rrf` | `False` | Merge BM25 and metadata rankings via Reciprocal Rank Fusion ($k=60$) |
+| `--rerank` | `False` | Run Stage-2 Cross-Encoder (`ms-marco-MiniLM-L6-v2`) over top candidates |
+| `--global-cache` | `False` | Search across all previously cached videos in SQLite, not just current search hits |
+| `--all-langs` | `False` | Include non-English transcripts in FTS5 matching |
+
+### Environment Variables
+
+- `YTSIFT_INVIDIOUS_URL` — Local/custom Invidious base URL (default: `http://127.0.0.1:3000`).
+- `YTSIFT_DB_PATH` — Override SQLite cache location (default: `~/.cache/ytsift/transcripts.db`).
+- `YTSIFT_ML_PYTHON` — Python interpreter with `torch` + `sentence-transformers` for optional `--rerank` / neural benchmarks.
+
+---
+
+## Using `ytsift` with AI Agents (`SKILL.md` & `AGENTS.md`)
+
+This repository ships two agent-facing markdown guides:
+
+1. **[`SKILL.md`](SKILL.md)** — Plug-and-play agent skill (with YAML frontmatter) teaching AI assistants (Antigravity, Claude Code, Codex, Cursor, Gemini CLI) how to invoke `ytsift --json -q`, formulate focused queries, and interpret `match_source` (`transcript` vs. `metadata_fallback`).
+   Register it globally for local agents in one line:
+   ```bash
+   mkdir -p ~/.agents/skills/ytsift && ln -sf "$(pwd)/SKILL.md" ~/.agents/skills/ytsift/SKILL.md
+   ```
+2. **[`AGENTS.md`](AGENTS.md)** — Repository invariants and test commands for coding agents contributing to `ytsift` itself.
+
+---
+
+## Pipeline Ablation Summary (`benchmarks/`)
+
+Six retrieval/ranking architectures were benchmarked head-to-head on a 109-video / 3,182-chunk corpus (Apple Silicon Metal `mps`):
+
+| Pipeline | Rank Latency | Key Finding |
+| :--- | :---: | :--- |
+| **A — Title + Description BM25** | `1–2 ms` | Fast zero-transcript fallback, but fooled by non-English audio behind English titles and produces no timestamps (`t=0s`). |
+| **B / Default — Transcript BM25 + Traction / RRF** | **`11–38 ms`** | Best speed/accuracy balance for a `$PATH` CLI: exact technical matching (`8086 ≠ 8085`), deep timestamp hits, zero ML cold-start overhead. |
+| **C — Dense Embeddings (`bge-small-en-v1.5`)** | `50–64 s` cold | Strongest on zero-keyword synonym queries, too slow cold-start per CLI invocation and blurs close identifiers (`8085` vs `8086`). |
+| **D — BM25 → Cross-Encoder Funnel (`MiniLM`)** | `0.27–0.55 s` infer *(+model load)* | Highest top-1 precision; exposed as an opt-in `--rerank` flag. |
+| **E — Timestamped Moment Ranking** | `37–44 ms` | Surfaces multiple non-overlapping sections inside long talks/lectures; exposed via `--moments K`. |
+| **F — Streaming `as_completed` + Early Exit** | Cuts `11–21 s` stalls | Integrated directly into the default fetcher via `--timeout` and `--early-exit`. |
+
+See [`benchmarks/README.md`](benchmarks/README.md) to run individual ablation scripts.
+
+---
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)
