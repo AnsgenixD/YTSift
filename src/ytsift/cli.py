@@ -16,6 +16,7 @@ import sys
 from . import __version__
 from .engine import DB_PATH, list_pending_queries, resume_all_pending, search_and_rank
 from .fetch import DEFAULT_FETCH_GAP_MAX, DEFAULT_FETCH_GAP_MIN
+from .trusted import add_trusted_channel, load_trusted_channels, remove_trusted_channel, resolve_trusted_path
 
 
 def _fmt_duration(seconds: int | float | None) -> str:
@@ -31,26 +32,46 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ytsift",
         description="Search YouTube, rank full transcripts with BM25 + traction, and return timestamped excerpts for humans & AI agents.",
     )
-    p.add_argument("query", nargs="*", help="Study topic or search query (optional with --resume/--resume-all/--list-pending)")
+    p.add_argument("query", nargs="*", help="Study topic or search query (optional with -Q/--resume/--resume-all/--list-pending/--list-trusted)")
+    p.add_argument(
+        "-Q",
+        "--query",
+        dest="extra_queries",
+        action="append",
+        default=[],
+        metavar="PHRASING",
+        help="Additional search phrasing for the same topic (repeatable; duplicates merged before fetching)",
+    )
     p.add_argument("-n", "--top-k", type=int, default=5, help="Number of ranked results to return (default: 5)")
-    p.add_argument("-m", "--max-results", type=int, default=12, help="Candidate videos to inspect (default: 12)")
+    p.add_argument("-m", "--max-results", type=int, default=12, help="Candidate videos per search phrasing (default: 12)")
     p.add_argument("--fetch-all", action="store_true", help="Fetch captions for all eligible candidates instead of capping at top-k + 2")
     p.add_argument("--resume", action="store_true", help="Resume one saved pending query after cooldown without re-searching YouTube")
     p.add_argument("--list-pending", action="store_true", help="List every saved query that still has pending candidates")
     p.add_argument("--resume-all", action="store_true", help="Resume every saved pending query sequentially, stopping if cooldown trips")
+    p.add_argument("--trust-channel", action="append", default=[], metavar="NAME", help="Include relevant videos from this trusted channel for this run (repeatable)")
+    p.add_argument("--trusted-file", default=None, metavar="PATH", help="Override trusted-channels config file (default: ~/.config/ytsift/trusted_channels.json)")
+    p.add_argument("--list-trusted", action="store_true", help="List configured trusted channels")
+    p.add_argument("--add-trusted", default=None, metavar="NAME", help="Add a channel name to the trusted-channels config file")
+    p.add_argument("--remove-trusted", default=None, metavar="NAME", help="Remove a channel name from the trusted-channels config file")
     p.add_argument("--json", action="store_true", help="Output structured JSON to stdout (for AI agents / jq)")
     p.add_argument("-q", "--quiet", action="store_true", help="Silence stderr progress logs")
+    p.add_argument(
+        "--sample-sec",
+        type=float,
+        default=60.0,
+        help="Duration in seconds of each early/middle/late transcript sample (default: 60)",
+    )
     p.add_argument(
         "--window-sec",
         type=float,
         default=180.0,
-        help="Transcript window (seconds) around best timestamp (0 = full transcript, default: 180)",
+        help="Set to 0 to return the full transcript in excerpt instead of the 3x1-min samples",
     )
     p.add_argument(
         "--max-chars",
         type=int,
-        default=1800,
-        help="Max characters per transcript excerpt (0 = unlimited, default: 1800)",
+        default=3000,
+        help="Max characters across transcript samples/excerpt (0 = unlimited, default: 3000)",
     )
     p.add_argument("--timeout", type=float, default=6.0, help="Per-video transcript fetch timeout in seconds (default: 6.0)")
     p.add_argument("--concurrency", type=int, default=1, help="Live transcript fetch concurrency (enforced to 1 for rate-limit safety)")
@@ -107,14 +128,20 @@ def _print_human(payload: dict) -> None:
         views = f"{r['views']:,}" if isinstance(r.get("views"), int) else "?"
         dur = _fmt_duration(r.get("duration_sec"))
         ch = f" · {r['channel']}" if r.get("channel") else ""
+        trust_badge = " [trusted]" if r.get("trusted_channel") else ""
         src_badge = " [metadata-fallback]" if r.get("match_source") == "metadata_fallback" else ""
         print(
-            f"{idx}. {r['title']}{ch} ({dur}, {views} views, score={r['blend_score']:.3f}){src_badge}"
+            f"{idx}. {r['title']}{ch} ({dur}, {views} views, score={r['blend_score']:.3f}){trust_badge}{src_badge}"
         )
         print(f"   {r['url']}")
         if r.get("matched_snippet"):
             print(f"   Match @ {r['start_sec']}s: {r['matched_snippet']}")
-        if r.get("excerpt"):
+        samples = r.get("samples") or []
+        if samples:
+            for smp in samples:
+                preview = smp["text"][:180] + ("..." if len(smp["text"]) > 180 else "")
+                print(f"   [{smp['position']} {smp['timestamp']}] {preview}")
+        elif r.get("excerpt"):
             preview = r["excerpt"][:280] + ("..." if len(r["excerpt"]) > 280 else "")
             print(f"   Excerpt: {preview}")
         if idx < len(results):
@@ -130,9 +157,11 @@ def _print_pending_queries(pending: list[dict]) -> None:
     for idx, item in enumerate(pending, 1):
         ts = datetime.fromtimestamp(item["updated_at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         lang_tag = item["lang"] if item["lang"] else "all"
+        extra_n = max(0, len(item.get("queries") or []) - 1)
+        extra_tag = f", +{extra_n} phrasing(s)" if extra_n else ""
         print(
             f"{idx}. {item['query']!r} — {item['pending_count']} pending / {item['done_count']} done "
-            f"(lang={lang_tag}, updated={ts})"
+            f"(lang={lang_tag}{extra_tag}, updated={ts})"
         )
 
 
@@ -163,6 +192,36 @@ def main(argv: list[str] | None = None) -> int:
 
     eff_db = os.environ.get("YTSIFT_DB_PATH") or DB_PATH
 
+    if args.add_trusted:
+        added, channels = add_trusted_channel(args.add_trusted, trusted_file=args.trusted_file)
+        if args.json:
+            print(json.dumps({"added": added, "channel": args.add_trusted.strip(), "trusted_channels": channels}, indent=2, ensure_ascii=False))
+        else:
+            verb = "Added" if added else "Already trusted"
+            print(f"ytsift: {verb} {args.add_trusted.strip()!r} ({len(channels)} trusted channel(s) in {resolve_trusted_path(args.trusted_file)})")
+        return 0
+
+    if args.remove_trusted:
+        removed, channels = remove_trusted_channel(args.remove_trusted, trusted_file=args.trusted_file)
+        if args.json:
+            print(json.dumps({"removed": removed, "channel": args.remove_trusted.strip(), "trusted_channels": channels}, indent=2, ensure_ascii=False))
+        else:
+            verb = "Removed" if removed else "Not found"
+            print(f"ytsift: {verb} {args.remove_trusted.strip()!r} ({len(channels)} trusted channel(s))")
+        return 0
+
+    if args.list_trusted:
+        channels = load_trusted_channels(trusted_file=args.trusted_file, extra=args.trust_channel)
+        if args.json:
+            print(json.dumps({"trusted_channels": channels, "path": str(resolve_trusted_path(args.trusted_file))}, indent=2, ensure_ascii=False))
+        elif not channels:
+            print(f"ytsift: 0 trusted channels configured ({resolve_trusted_path(args.trusted_file)}).")
+        else:
+            print(f"ytsift: {len(channels)} trusted channel(s) ({resolve_trusted_path(args.trusted_file)}):")
+            for idx, ch in enumerate(channels, 1):
+                print(f"{idx}. {ch}")
+        return 0
+
     if args.list_pending:
         pending = list_pending_queries(db_path=eff_db)
         if args.json:
@@ -171,8 +230,8 @@ def main(argv: list[str] | None = None) -> int:
             _print_pending_queries(pending)
         return 0
 
-    if not query and not (args.resume or args.resume_all):
-        parser.error("query is required unless --resume, --resume-all, or --list-pending is specified")
+    if not query and not args.extra_queries and not (args.resume or args.resume_all):
+        parser.error("query is required unless -Q, --resume, --resume-all, --list-pending, or --list-trusted is specified")
 
     window_sec = None if args.window_sec <= 0 else args.window_sec
 
@@ -184,12 +243,15 @@ def main(argv: list[str] | None = None) -> int:
                 fetch_gap_min=max(0.0, args.fetch_gap_min),
                 fetch_gap_max=max(max(0.0, args.fetch_gap_min), args.fetch_gap_max),
                 window_sec=window_sec,
+                sample_sec=max(10.0, args.sample_sec),
                 max_excerpt_chars=max(0, args.max_chars),
                 scope_to_search=not args.global_cache,
                 min_views=max(0, args.min_views),
                 use_rrf=args.rrf,
                 moments_per_video=max(1, args.moments),
                 use_rerank=args.rerank,
+                trusted_channels=args.trust_channel or None,
+                trusted_file=args.trusted_file,
                 db_path=eff_db,
                 quiet=args.quiet,
                 log_path=args.log_path,
@@ -213,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         payload = search_and_rank(
             query=query,
+            queries=args.extra_queries or None,
             max_results=max(1, args.max_results),
             top_k=max(1, args.top_k),
             max_concurrency=1,
@@ -223,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             early_exit_hits=args.early_exit,
             window_sec=window_sec,
+            sample_sec=max(10.0, args.sample_sec),
             max_excerpt_chars=max(0, args.max_chars),
             scope_to_search=not args.global_cache,
             lang=None if args.all_langs else "en",
@@ -230,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
             use_rrf=args.rrf,
             moments_per_video=max(1, args.moments),
             use_rerank=args.rerank,
+            trusted_channels=args.trust_channel or None,
+            trusted_file=args.trusted_file,
             db_path=eff_db,
             quiet=args.quiet,
             log_path=args.log_path,

@@ -54,9 +54,173 @@ _ENGLISH_FUNCTION_WORDS = {
     "them", "also", "just", "like", "how", "more", "very", "because", "only",
 }
 
+_COMPARISON_RE = re.compile(
+    r"\b(?:vs\.?|versus|compar(?:e|ed|ing|ison)|differen(?:ce|ces|t)|migrat(?:e|ed|ing|ion)|upgrad(?:e|ed|ing))\b",
+    re.IGNORECASE,
+)
+_UNIT_OR_ORDINAL_RE = re.compile(
+    r"^\d+(?:st|nd|rd|th|bit|bits|b|kb|mb|gb|tb|hz|khz|mhz|ghz|ms|s|sec|secs|min|mins|hr|hrs|p|k|x|d|m)$",
+    re.IGNORECASE,
+)
+_VERSION_SEQUENCE_WORDS = {
+    "part", "lecture", "lec", "module", "mod", "unit", "chapter", "ch", "episode", "ep",
+    "lesson", "class", "session", "day", "week", "step", "stage", "phase", "level", "grade",
+    "top", "best", "first", "last", "in", "for", "of", "with", "and", "or", "to", "by", "at",
+    "from", "vs", "versus", "no", "num", "number", "video", "vid", "tutorial", "tut", "demo",
+    "example", "ex", "problem", "q", "question", "set", "lab", "exp", "experiment", "sec",
+    "min", "mins", "hour", "hours", "minute", "minutes", "year", "years", "bit", "bits",
+    "byte", "bytes", "pin", "pins", "mode", "modes", "flag", "flags", "port", "ports",
+    "register", "registers", "address", "memory", "stack", "page", "line", "segment",
+    "offset", "word", "code", "size", "length", "base", "limit", "index", "count", "time",
+    "point", "case", "type", "rule", "method", "way", "ways", "thing", "things", "tip", "tips",
+}
+_NAMED_VER_RE = re.compile(r"\b([a-z][a-z+#.-]{1,16})[\s/]+v?(\d+(?:\.\d+)*)\b", re.IGNORECASE)
+_ALNUM_MODEL_RE = re.compile(r"\b([a-z]{1,10}\d+[a-z0-9]*|\d+[a-z]{1,6})\b", re.IGNORECASE)
+_PURE_MODEL_NUM_RE = re.compile(r"\b(\d{3,5})\b")
+_MODEL_SPLIT_RE = re.compile(r"^([a-z]*)(\d+)", re.IGNORECASE)
+
+
+def _is_year_token(num_str: str) -> bool:
+    return len(num_str) == 4 and num_str.isdigit() and 1990 <= int(num_str) <= 2039
+
+
+def extract_version_identifiers(text: str) -> tuple[set[str], dict[str, set[str]]]:
+    """Extract `(model_ids, named_versions)` from text structurally.
+
+    - `model_ids`: processor/chip/alphanumeric identifiers (e.g. `8086`, `8085`, `8051`,
+      `arm7`, `esp32`, `ipv6`, `fts5`, `http3`, `v2`), ignoring calendar years & units.
+    - `named_versions`: `{family: {ver, ...}}` (e.g. `{"python": {"3"}, "vue": {"3"}, "tls": {"1.3"}}`).
+    """
+    if not text:
+        return set(), {}
+    models: set[str] = set()
+    named: dict[str, set[str]] = {}
+
+    for m in _NAMED_VER_RE.finditer(text):
+        fam = m.group(1).lower().strip(".-")
+        ver = m.group(2)
+        if not fam or fam in _VERSION_SEQUENCE_WORDS or _is_year_token(ver):
+            continue
+        named.setdefault(fam, set()).add(ver)
+
+    for m in _PURE_MODEL_NUM_RE.finditer(text):
+        num = m.group(1)
+        if not _is_year_token(num):
+            models.add(num)
+
+    for m in _ALNUM_MODEL_RE.finditer(text):
+        tok = m.group(1).lower()
+        if _UNIT_OR_ORDINAL_RE.match(tok):
+            continue
+        if tok.startswith("0x"):
+            continue
+        models.add(tok)
+
+    return models, named
+
+
+def _versions_compatible(q_ver: str, cand_ver: str) -> bool:
+    return (
+        q_ver == cand_ver
+        or cand_ver.startswith(q_ver + ".")
+        or q_ver.startswith(cand_ver + ".")
+    )
+
+
+def _models_compatible(q_id: str, cand_id: str) -> bool:
+    if q_id == cand_id:
+        return True
+    mq = _MODEL_SPLIT_RE.match(q_id)
+    mc = _MODEL_SPLIT_RE.match(cand_id)
+    if mq and mc:
+        # e.g., `arm7` matches `arm7tdmi`, `8051` matches `8051mc`
+        return mq.group(1) == mc.group(1) and mq.group(2) == mc.group(2)
+    return False
+
+
+def _models_compete(q_id: str, cand_id: str, *, in_title: bool) -> bool:
+    if _models_compatible(q_id, cand_id):
+        return False
+    mq = _MODEL_SPLIT_RE.match(q_id)
+    mc = _MODEL_SPLIT_RE.match(cand_id)
+    if not (mq and mc):
+        return False
+    p_q, n_q = mq.group(1), mq.group(2)
+    p_c, n_c = mc.group(1), mc.group(2)
+    # Same non-empty alphanumeric prefix with different version/model number (arm7 vs arm9, esp32 vs esp8266, ipv4 vs ipv6)
+    if p_q and p_q == p_c and n_q != n_c:
+        return True
+    # Pure numeric processor/chip models (8086 vs 8085, 8086 vs 8051, 8086 vs 6502)
+    if not p_q and not p_c and n_q != n_c:
+        if in_title:
+            return True
+        # In transcript body, require same digit width & leading digit (e.g. 8086 vs 8085/8051)
+        # so arbitrary worked-example memory values (e.g. 2050, 1000) never false-trigger
+        return len(n_q) == len(n_c) and n_q[0] == n_c[0]
+    return False
+
+
+def is_version_mismatch(
+    query: str,
+    title: str,
+    transcript_text: str = "",
+    description: str = "",
+) -> bool:
+    """Return True if a video targets a different processor/model/version than `query`,
+    unless it is a comparison covering the requested target."""
+    q_models, q_named = extract_version_identifiers(query)
+    if not q_models and not q_named:
+        return False
+
+    t_models, t_named = extract_version_identifiers(title)
+    body_text = f"{title} {description} {transcript_text}"
+    b_models, b_named = extract_version_identifiers(body_text)
+
+    # Check if the video explicitly matches requested identifiers in title or body
+    title_matches_model = any(_models_compatible(q, c) for q in q_models for c in t_models)
+    body_matches_model = any(_models_compatible(q, c) for q in q_models for c in b_models)
+
+    q_is_comparison = bool(_COMPARISON_RE.search(query))
+    t_is_comparison = bool(_COMPARISON_RE.search(title))
+
+    # 1. Named version pairs (e.g. Python 3 vs Python 2, Vue 3 vs Vue 2, TLS 1.3 vs TLS 1.2)
+    for fam, q_vers in q_named.items():
+        t_vers = t_named.get(fam, set())
+        b_vers = b_named.get(fam, set())
+        t_has_match = any(_versions_compatible(qv, cv) for qv in q_vers for cv in t_vers)
+        b_has_match = any(_versions_compatible(qv, cv) for qv in q_vers for cv in b_vers)
+        if t_vers and not t_has_match:
+            if (q_is_comparison or t_is_comparison) and b_has_match:
+                continue
+            return True
+        if not t_vers and b_vers and not b_has_match:
+            if (q_is_comparison or t_is_comparison) and b_has_match:
+                continue
+            return True
+
+    # 2. Processor / chip / alphanumeric model IDs (e.g. 8086 vs 8085, ESP32 vs ESP8266, ARM7 vs ARM9)
+    if q_models and not title_matches_model:
+        # Title names a competing processor/model (e.g. "Stack in 8085 Microprocessor" for an 8086 query)
+        title_competes = any(_models_compete(q, c, in_title=True) for q in q_models for c in t_models)
+        if title_competes:
+            if (q_is_comparison or t_is_comparison) and body_matches_model:
+                return False
+            return True
+
+        # Generic title without model ID, while transcript talks about a competing model >= 2 times and never the requested one
+        if not t_models and transcript_text and not body_matches_model:
+            body_l = transcript_text.lower()
+            for q in q_models:
+                for c in b_models:
+                    if _models_compete(q, c, in_title=False):
+                        if len(re.findall(rf"\b{re.escape(c)}\b", body_l)) >= 2:
+                            return True
+
+    return False
+
 
 def query_tokens(query: str) -> list[str]:
-    all_tokens = re.findall(r"\w+", query.lower(), flags=re.UNICODE)
+    all_tokens = list(dict.fromkeys(re.findall(r"\w+", query.lower(), flags=re.UNICODE)))
     tokens = [t for t in all_tokens if len(t) > 1 and t not in STOPWORDS]
     return tokens or all_tokens
 
@@ -335,11 +499,19 @@ logits = model.predict(pairs, show_progress_bar=False)
 probs = [1.0 / (1.0 + math.exp(-float(s))) for s in logits]
 print(json.dumps(probs))
 """
+    def _rerank_text(item: dict) -> str:
+        if item.get("excerpt"):
+            return str(item["excerpt"])
+        samples = item.get("samples") or []
+        if samples:
+            return " ".join(str(s.get("text") or "") for s in samples).strip()
+        return str(item.get("matched_snippet") or "")
+
     payload = {
         "model": "cross-encoder/ms-marco-MiniLM-L6-v2",
         "query": query,
         "items": [
-            {"title": c.get("title") or "", "excerpt": c.get("excerpt") or c.get("matched_snippet") or ""}
+            {"title": c.get("title") or "", "excerpt": _rerank_text(c)}
             for c in candidates
         ],
     }

@@ -18,7 +18,6 @@ from ytsift import engine
 from ytsift.fetch import (
     _THREAD_LOCAL,
     _TimeoutSession,
-    _parse_webvtt,
     clear_cooldown,
     compute_uncapped_fetch_wait,
     fetch_one,
@@ -35,8 +34,11 @@ class YtSiftEngineTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self._tmp.name, "test_transcripts.db")
         self.log_path = os.path.join(self._tmp.name, "events.jsonl")
+        self.trusted_path = os.path.join(self._tmp.name, "trusted_channels.json")
         self._prev_log_env = os.environ.get("YTSIFT_LOG_PATH")
+        self._prev_trusted_env = os.environ.get("YTSIFT_TRUSTED_CHANNELS")
         os.environ["YTSIFT_LOG_PATH"] = self.log_path
+        os.environ["YTSIFT_TRUSTED_CHANNELS"] = self.trusted_path
         engine.init_db(self.db_path)
 
     def tearDown(self) -> None:
@@ -44,6 +46,10 @@ class YtSiftEngineTests(unittest.TestCase):
             os.environ.pop("YTSIFT_LOG_PATH", None)
         else:
             os.environ["YTSIFT_LOG_PATH"] = self._prev_log_env
+        if self._prev_trusted_env is None:
+            os.environ.pop("YTSIFT_TRUSTED_CHANNELS", None)
+        else:
+            os.environ["YTSIFT_TRUSTED_CHANNELS"] = self._prev_trusted_env
         self._tmp.cleanup()
 
     def test_fts5_query_sanitization_and_stopwords(self) -> None:
@@ -223,7 +229,7 @@ class YtSiftEngineTests(unittest.TestCase):
         # (never emits the generic channel bio OR the unseen promo phrase, with ZERO word blocklists!)
         self.assertEqual(by_id["ch_v2"]["clean_excerpt"], v2["title"])
 
-    def test_distinct_moments_and_webvtt_parser(self) -> None:
+    def test_distinct_moments_selection(self) -> None:
         chunks = [
             {"video_id": "v1", "start_sec": 100.0, "bm25_score": 10.0},
             {"video_id": "v1", "start_sec": 120.0, "bm25_score": 9.5},
@@ -231,12 +237,6 @@ class YtSiftEngineTests(unittest.TestCase):
         ]
         moments = engine.select_distinct_moments(chunks, max_per_video=2, min_gap_sec=90.0)
         self.assertEqual([m["start_sec"] for m in moments], [100.0, 300.0])
-
-        sample_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:04.500\nHello <c>world</c>\n\n00:01:02.250 --> 00:01:05.000\nSecond cue\n"
-        parsed = _parse_webvtt(sample_vtt)
-        self.assertEqual(len(parsed), 2)
-        self.assertEqual(parsed[0]["text"], "Hello world")
-        self.assertAlmostEqual(parsed[1]["start"], 62.25)
 
     def test_step1_success_does_not_clear_newer_cooldown(self) -> None:
         cd_file = Path(self._tmp.name) / ".block_until"
@@ -421,9 +421,7 @@ class YtSiftEngineTests(unittest.TestCase):
             "ytsift.engine.search_with_invidious", return_value=[dict(c) for c in fake_candidates]
         ) as mock_search, patch(
             "ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_pass1
-        ), patch("ytsift.fetch.fetch_transcript_invidious", return_value=None), patch(
-            "ytsift.fallback.search_with_ytdlp"
-        ) as mock_fb_ytdlp:
+        ), patch("ytsift.fallback.search_with_ytdlp") as mock_fb_ytdlp:
             res1 = engine.search_and_rank(
                 query="8051 interrupt enable register",
                 max_results=8,
@@ -632,9 +630,7 @@ class YtSiftEngineTests(unittest.TestCase):
 
         with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
             "ytsift.engine.search_with_invidious", return_value=candidates
-        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch), patch(
-            "ytsift.fetch.fetch_transcript_invidious", return_value=None
-        ):
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
             res = engine.search_and_rank(
                 query="8051 serial port SCON",
                 max_results=6,
@@ -745,9 +741,7 @@ class YtSiftEngineTests(unittest.TestCase):
 
             with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
                 "ytsift.engine.search_with_invidious", return_value=cands
-            ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fail_immediately), patch(
-                "ytsift.fetch.fetch_transcript_invidious"
-            ) as mock_inv_caps:
+            ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fail_immediately):
                 res = engine.search_and_rank(
                     query=f"8051 timers {exc_cls.__name__}",
                     max_results=5,
@@ -761,9 +755,8 @@ class YtSiftEngineTests(unittest.TestCase):
                     live_lock_file=lock_file,
                     cooldown_file=cd_file,
                 )
-                # Zero secondary live fetches & zero Invidious caption attempts after block
+                # Zero secondary live fetches after first block
                 self.assertEqual(len(calls), 1)
-                mock_inv_caps.assert_not_called()
                 self.assertTrue(is_in_cooldown(cooldown_file=cd_file))
                 self.assertTrue(res["provisional"])
                 self.assertEqual(res["pending_count"], 5)
@@ -1020,6 +1013,504 @@ class YtSiftEngineTests(unittest.TestCase):
                 mock_req.assert_not_called()
         finally:
             sess.close()
+
+    def test_three_one_minute_samples_early_middle_late(self) -> None:
+        from ytsift.cache import get_transcript_samples
+
+        # 20-minute lecture (0s..1200s): genuine teaching through 1000s, followed by 200s sponsor/book outro!
+        snippets = []
+        for sec in range(0, 1200, 10):
+            if sec < 60:
+                txt = f"early motivation why virtual memory paging and page tables exist at {sec}s"
+            elif 540 <= sec < 620:
+                txt = f"middle worked page table address translation and TLB example at {sec}s"
+            elif 820 <= sec < 1000:
+                txt = f"late teaching tying page fault handling back to TLB and virtual memory paging at {sec}s"
+            elif sec >= 1000:
+                txt = f"buy my book on amazon link below use discount coupon subscribe to sponsor channel at {sec}s"
+            else:
+                txt = f"lecture body virtual memory paging page table TLB discussion at {sec}s"
+            snippets.append({"text": txt, "start": float(sec), "duration": 10.0})
+
+        vid = {
+            "id": "lec_20m",
+            "title": "Virtual Memory Paging Deep Dive",
+            "channel": "Systems Lecture Hall",
+            "views": 45000,
+            "upload_date": 1730000000,
+        }
+        engine.save_cached_transcript(vid, snippets, lang="en", db_path=self.db_path)
+        engine.index_transcript_chunks("lec_20m", snippets, lang="en", db_path=self.db_path)
+
+        samples = get_transcript_samples(
+            "lec_20m",
+            sample_sec=60.0,
+            db_path=self.db_path,
+            query="virtual memory paging",
+            title=vid["title"],
+        )
+        self.assertEqual([s["position"] for s in samples], ["early", "middle", "late"])
+        # Strictly non-overlapping, ~60s windows, with timestamps & deep links
+        self.assertLess(samples[0]["end_sec"], samples[1]["start_sec"])
+        self.assertLess(samples[1]["end_sec"], samples[2]["start_sec"])
+        self.assertIn("early motivation", samples[0]["text"])
+        self.assertIn("middle worked page table", samples[1]["text"])
+        # Late sample MUST come from the teaching portion and skip the 200s advert/book outro!
+        self.assertIn("late teaching", samples[2]["text"])
+        self.assertNotIn("amazon", samples[2]["text"])
+        self.assertNotIn("sponsor", samples[2]["text"])
+        self.assertEqual(samples[0]["timestamp"], "0:00")
+        self.assertIn("&t=", samples[1]["url"])
+        self.assertIn("&t=", samples[2]["url"])
+
+        # Short video (40s) returns 1 sample without duplicating text
+        short_snips = [{"text": f"short line {i}", "start": float(i * 10), "duration": 10.0} for i in range(4)]
+        engine.save_cached_transcript({"id": "short_40s", "title": "Short", "views": 1000, "upload_date": 1730000000}, short_snips, lang="en", db_path=self.db_path)
+        short_samples = get_transcript_samples("short_40s", sample_sec=60.0, db_path=self.db_path)
+        self.assertEqual([s["position"] for s in short_samples], ["early"])
+
+        # End-to-end search_and_rank returns `samples` ONLY (no duplicated `excerpt` key!)
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", return_value=[dict(vid, description="", duration=1200)]
+        ):
+            res = engine.search_and_rank(
+                query="virtual memory paging",
+                top_k=3,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+            # Full-transcript mode (`window_sec=None`) returns `excerpt` ONLY (no duplicated `samples`)
+            res_full = engine.search_and_rank(
+                query="virtual memory paging",
+                top_k=1,
+                window_sec=None,
+                max_excerpt_chars=0,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+        r0 = res["results"][0]
+        self.assertEqual([s["position"] for s in r0["samples"]], ["early", "middle", "late"])
+        self.assertNotIn("excerpt", r0)
+        self.assertIn("excerpt", res_full["results"][0])
+        self.assertNotIn("samples", res_full["results"][0])
+        self.assertIn("early motivation", res_full["results"][0]["excerpt"])
+        self.assertIn("late teaching", res_full["results"][0]["excerpt"])
+
+    def test_multi_phrasing_search_deduplicates_before_fetch(self) -> None:
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # 3 phrasings return 9 raw entries -> only 5 unique videos (v_shared appears in all 3!)
+        search_map = {
+            "virtual memory paging": [
+                {"id": "v_shared", "title": "Virtual Memory & Page Tables", "description": "", "channel": "ChA", "duration": 900, "views": 60000, "upload_date": 1730000000},
+                {"id": "v_p1_only", "title": "Paging Basics", "description": "", "channel": "ChB", "duration": 600, "views": 20000, "upload_date": 1730000000},
+                {"id": "v_dup12", "title": "Address Translation", "description": "", "channel": "ChC", "duration": 600, "views": 25000, "upload_date": 1730000000},
+            ],
+            "page table address translation": [
+                {"id": "v_shared", "title": "Virtual Memory & Page Tables", "description": "Richer description merged!", "channel": "ChA", "duration": 900, "views": 65000, "upload_date": 1730000000},
+                {"id": "v_dup12", "title": "Address Translation", "description": "", "channel": "ChC", "duration": 600, "views": 25000, "upload_date": 1730000000},
+                {"id": "v_p2_only", "title": "Multi-level Page Tables", "description": "", "channel": "ChD", "duration": 700, "views": 30000, "upload_date": 1730000000},
+            ],
+            "TLB page fault": [
+                {"id": "v_shared", "title": "Virtual Memory & Page Tables", "description": "", "channel": "ChA", "duration": 900, "views": 60000, "upload_date": 1730000000},
+                {"id": "v_p3_only", "title": "TLB Misses and Page Faults", "description": "", "channel": "ChE", "duration": 500, "views": 35000, "upload_date": 1730000000},
+                {"id": "v_p2_only", "title": "Multi-level Page Tables", "description": "", "channel": "ChD", "duration": 700, "views": 30000, "upload_date": 1730000000},
+            ],
+        }
+        fetched_ids: list[str] = []
+
+        def fake_search(q: str, max_results: int = 12):
+            return [dict(x) for x in search_map.get(q, [])]
+
+        def fake_fetch(vid: str, english_only: bool = True, timeout: float = 5.0):
+            fetched_ids.append(vid)
+            return (
+                [
+                    {"text": f"virtual memory paging page table TLB page fault explained in {vid}", "start": float(i * 30), "duration": 30.0}
+                    for i in range(10)
+                ],
+                "en",
+            )
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", side_effect=fake_search
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
+            res = engine.search_and_rank(
+                query="virtual memory paging",
+                queries=["page table address translation", "TLB page fault", "virtual memory paging"],
+                max_results=12,
+                top_k=5,
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        # Deduplicated before fetching: 9 raw entries -> exactly 5 unique live fetches!
+        self.assertEqual(len(res["queries"]), 3)
+        self.assertEqual(res["raw_candidates_before_merge"], 9)
+        self.assertEqual(res["candidates_searched"], 5)
+        self.assertEqual(len(fetched_ids), 5)
+        self.assertEqual(len(set(fetched_ids)), 5)
+
+        by_id = {r["video_id"]: r for r in res["results"]}
+        self.assertEqual(len(by_id["v_shared"]["matched_queries"]), 3)
+        self.assertEqual(by_id["v_shared"]["views"], 65000)
+
+    def test_trusted_channels_included_alongside_new_teachers(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from ytsift.cli import main as cli_main
+        from ytsift.trusted import load_trusted_channels
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # 1. Default trusted list is empty (zero hardcoded channels)
+        self.assertEqual(load_trusted_channels(trusted_file=self.trusted_path), [])
+
+        # 2. CLI --add-trusted / --list-trusted / --remove-trusted
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli_main(["--add-trusted", "Systems Chalkboard", "--trusted-file", self.trusted_path, "--json"]), 0)
+        self.assertEqual(json.loads(buf.getvalue())["trusted_channels"], ["Systems Chalkboard"])
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            self.assertEqual(cli_main(["--list-trusted", "--trusted-file", self.trusted_path, "--json"]), 0)
+        self.assertEqual(json.loads(buf2.getvalue())["trusted_channels"], ["Systems Chalkboard"])
+
+        # 3. Regular search returns 6 high-view new channels and omits trusted channel;
+        #    trusted search returns 1 relevant lower-view video + 1 off-topic video.
+        new_cands = [
+            {
+                "id": f"new_{i}",
+                "title": f"TCP Congestion Control Lecture {i}",
+                "description": "TCP congestion window and AIMD",
+                "channel": f"NewChannel {i}",
+                "duration": 600,
+                "views": 200_000 + i * 10_000,
+                "upload_date": 1760000000,
+            }
+            for i in range(6)
+        ]
+        trusted_cands = [
+            {
+                "id": "trusted_rel",
+                "title": "TCP Congestion Control — Why Slow Start Exists",
+                "description": "Worked packet loss example for TCP congestion window",
+                "channel": "Systems Chalkboard",
+                "duration": 1200,
+                "views": 6_000,  # Lower views -> ranks outside top 4 by blend score alone
+                "upload_date": 1600000000,
+            },
+            {
+                "id": "trusted_offtopic",
+                "title": "Sourdough Bread Baking Tips",
+                "description": "Flour hydration and oven spring",
+                "channel": "Systems Chalkboard",
+                "duration": 500,
+                "views": 90_000,
+                "upload_date": 1760000000,
+            },
+        ]
+
+        fetched_ids: list[str] = []
+
+        def fake_search(q: str, max_results: int = 12):
+            if "Systems Chalkboard" in q:
+                return [dict(x) for x in trusted_cands]
+            return [dict(x) for x in new_cands]
+
+        def fake_fetch(vid: str, english_only: bool = True, timeout: float = 5.0):
+            fetched_ids.append(vid)
+            return (
+                [
+                    {"text": f"TCP congestion control slow start AIMD window example in {vid}", "start": float(i * 30), "duration": 30.0}
+                    for i in range(8)
+                ],
+                "en",
+            )
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", side_effect=fake_search
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
+            res = engine.search_and_rank(
+                query="TCP congestion control",
+                max_results=6,
+                top_k=4,
+                fetch_all=False,  # Even without --fetch-all, relevant trusted video must be fetched!
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        # Off-topic video from trusted channel was NEVER fetched or included
+        self.assertNotIn("trusted_offtopic", fetched_ids)
+        self.assertIn("trusted_rel", fetched_ids)
+
+        # Relevant trusted video is ALWAYS included alongside newly discovered teachers
+        result_ids = [r["video_id"] for r in res["results"]]
+        self.assertIn("trusted_rel", result_ids)
+        trusted_res = [r for r in res["results"] if r["trusted_channel"]]
+        new_res = [r for r in res["results"] if not r["trusted_channel"]]
+        self.assertEqual([r["video_id"] for r in trusted_res], ["trusted_rel"])
+        self.assertGreaterEqual(len(new_res), 3)
+
+        # 4. Reverse case: even when 5 trusted videos outrank all new videos (top_k=4),
+        #    all 5 relevant trusted videos AND >=2 new teachers are still included!
+        many_trusted = [
+            {
+                "id": f"tr_{i}",
+                "title": f"TCP Congestion Control Deep Dive {i}",
+                "description": "TCP congestion control",
+                "channel": "Systems Chalkboard",
+                "duration": 900,
+                "views": 900_000,
+                "upload_date": 1765000000,
+            }
+            for i in range(5)
+        ]
+        for v in many_trusted:
+            sn = [{"text": f"TCP congestion control AIMD {v['id']}", "start": 0.0, "duration": 20.0}]
+            engine.save_cached_transcript(v, sn, lang="en", db_path=self.db_path)
+            engine.index_transcript_chunks(v["id"], sn, lang="en", db_path=self.db_path)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious",
+            side_effect=lambda q, max_results=12: [dict(x) for x in (many_trusted if "Systems Chalkboard" in q else new_cands)],
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
+            res_many = engine.search_and_rank(
+                query="TCP congestion control",
+                max_results=6,
+                top_k=4,
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        tr_many_ids = {r["video_id"] for r in res_many["results"] if r["trusted_channel"]}
+        new_many_ids = {r["video_id"] for r in res_many["results"] if not r["trusted_channel"]}
+        self.assertTrue({f"tr_{i}" for i in range(5)}.issubset(tr_many_ids))
+        self.assertGreaterEqual(len(new_many_ids), 2)
+
+        # 5. CLI --remove-trusted empties the list cleanly
+        buf3 = io.StringIO()
+        with redirect_stdout(buf3):
+            self.assertEqual(cli_main(["--remove-trusted", "Systems Chalkboard", "--trusted-file", self.trusted_path, "--json"]), 0)
+        self.assertEqual(json.loads(buf3.getvalue())["trusted_channels"], [])
+
+    def test_version_mismatch_rejects_wrong_processor_keeps_comparison(self) -> None:
+        from ytsift.rank import is_version_mismatch
+
+        # 1. Processor & model mismatches rejected
+        self.assertTrue(
+            is_version_mismatch(
+                "8086 stack operations push pop",
+                "Stack in 8085 Microprocessor: PUSH & POP Instructions | 8085 Microprocessor",
+            )
+        )
+        self.assertTrue(is_version_mismatch("8086 interrupts", "8051 Microcontroller Interrupts"))
+        self.assertTrue(is_version_mismatch("ESP32 WiFi server", "ESP8266 WiFi Setup Tutorial"))
+        self.assertTrue(is_version_mismatch("Python 3 asyncio", "Python 2.7 Async Networking"))
+        self.assertTrue(is_version_mismatch("Vue 3 reactivity", "Vue 2 Reactivity Deep Dive"))
+        self.assertTrue(is_version_mismatch("TLS 1.3 handshake", "TLS 1.2 Handshake Explained"))
+        # Comparison that doesn't involve 8086 is still rejected
+        self.assertTrue(is_version_mismatch("8086 architecture", "8085 vs Z80 Architecture Comparison"))
+
+        # Generic title whose transcript talks repeatedly about 8085 (never 8086) is rejected
+        self.assertTrue(
+            is_version_mismatch(
+                "8086 push pop stack",
+                "Push and Pop Stack Operations Explained",
+                transcript_text="In the 8085 microprocessor, 8085 push and pop operate on the 8085 stack pointer.",
+            )
+        )
+
+        # 2. True matches & valid comparisons kept (even when ASR has typos or memory addresses)
+        self.assertFalse(
+            is_version_mismatch(
+                "8086 push pop stack",
+                "8086 PUSH & POP instructions",
+                transcript_text="in this video of 886 instruction set we move 2050 into bx and discuss 486 later",
+            )
+        )
+        self.assertFalse(is_version_mismatch("8086 architecture", "8085 vs 8086 Microprocessor Differences"))
+        self.assertFalse(is_version_mismatch("Python 3 typing", "Migrating from Python 2 to Python 3"))
+        self.assertFalse(is_version_mismatch("ARM7 pipeline", "ARM7TDMI 3-Stage Pipeline Explained"))
+        self.assertFalse(is_version_mismatch("Python 3.12 tutorial", "Python 3 Tutorial for Beginners 2026"))
+
+        # 3. End-to-end: 8085 video is skipped before fetch AND blocked from ranking on an 8086 query
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # Seed a cached 8085 video with high views + an 8086 video + an 8085-vs-8086 comparison
+        v8085 = {"id": "vid_8085", "title": "Stack in 8085 Microprocessor: PUSH & POP", "description": "", "channel": "ChA", "duration": 900, "views": 900000, "upload_date": 1750000000}
+        v8086 = {"id": "vid_8086", "title": "8086 PUSH and POP Instructions", "description": "", "channel": "ChB", "duration": 600, "views": 25000, "upload_date": 1750000000}
+        vcmp = {"id": "vid_cmp", "title": "8085 vs 8086 Stack Comparison", "description": "", "channel": "ChC", "duration": 600, "views": 30000, "upload_date": 1750000000}
+        v8085_uncached = {"id": "vid_8085_live", "title": "8085 Stack Pointer Tutorial", "description": "", "channel": "ChD", "duration": 600, "views": 500000, "upload_date": 1750000000}
+
+        for v, txt in [
+            (v8085, "8085 push and pop stack instructions in 8085 microprocessor"),
+            (v8086, "8086 push and pop stack operations with SP and SS"),
+            (vcmp, "comparing 8085 vs 8086 stack push and pop instructions"),
+        ]:
+            sn = [{"text": txt, "start": 0.0, "duration": 30.0}]
+            engine.save_cached_transcript(v, sn, lang="en", db_path=self.db_path)
+            engine.index_transcript_chunks(v["id"], sn, lang="en", db_path=self.db_path)
+
+        live_calls: list[str] = []
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious",
+            return_value=[dict(v8085), dict(v8086), dict(vcmp), dict(v8085_uncached)],
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=lambda vid, *a, **k: live_calls.append(vid)):
+            res = engine.search_and_rank(
+                query="8086 stack operations push pop",
+                max_results=10,
+                top_k=5,
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        # Uncached 8085 video wasn't even fetched; cached 8085 didn't rank; 8086 + comparison DID rank
+        self.assertEqual(live_calls, [])
+        result_ids = {r["video_id"] for r in res["results"]}
+        self.assertNotIn("vid_8085", result_ids)
+        self.assertNotIn("vid_8085_live", result_ids)
+        self.assertEqual(result_ids, {"vid_8086", "vid_cmp"})
+
+    def test_resume_saves_and_restores_all_query_phrasings(self) -> None:
+        from youtube_transcript_api import IpBlocked
+        from ytsift.cache import list_pending_queries
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        phrasings = ["8086 stack operations", "8086 push pop instructions", "SS SP pointer register"]
+        search_results = {
+            phrasings[0]: [
+                {"id": "rp_1", "title": "8086 Stack Basics", "description": "", "channel": "Ch1", "duration": 400, "views": 20000, "upload_date": 1750000000},
+            ],
+            phrasings[1]: [
+                {"id": "rp_2", "title": "8086 Push Pop Deep Dive", "description": "", "channel": "Ch2", "duration": 400, "views": 25000, "upload_date": 1750000000},
+            ],
+            phrasings[2]: [
+                {"id": "rp_3", "title": "8086 SS and SP Register", "description": "", "channel": "Ch3", "duration": 400, "views": 30000, "upload_date": 1750000000},
+            ],
+        }
+
+        # Pass 1: rp_1 succeeds, rp_2 hits IpBlocked -> saves pending state + all 3 phrasings
+        def fake_fetch_p1(vid: str, english_only: bool = True, timeout: float = 5.0):
+            if vid == "rp_1":
+                return ([{"text": "8086 stack operations explained", "start": 0.0, "duration": 20.0}], "en")
+            raise IpBlocked(vid)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", side_effect=lambda q, max_results=12: [dict(x) for x in search_results.get(q, [])]
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_p1):
+            res1 = engine.search_and_rank(
+                query=phrasings[0],
+                queries=phrasings[1:],
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        self.assertTrue(res1["provisional"])
+        self.assertEqual(res1["queries"], phrasings)
+        pending_list = list_pending_queries(db_path=self.db_path)
+        self.assertEqual(len(pending_list), 1)
+        self.assertEqual(pending_list[0]["queries"], phrasings)
+
+        # Clear cooldown and resume WITHOUT passing any queries -> all 3 phrasings restored!
+        cd_file.unlink()
+
+        def fake_fetch_p2(vid: str, english_only: bool = True, timeout: float = 5.0):
+            if vid == "rp_3":
+                # Matches ONLY phrasing #3 ("SS SP pointer register"), not phrasing #1!
+                return ([{"text": "8086 SS SP pointer register addressing", "start": 0.0, "duration": 20.0}], "en")
+            return ([{"text": "8086 push pop instructions example", "start": 0.0, "duration": 20.0}], "en")
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_p2
+        ):
+            res2 = engine.search_and_rank(
+                query="",
+                resume=True,
+                top_k=5,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                trusted_file=self.trusted_path,
+            )
+
+        self.assertFalse(res2["provisional"])
+        self.assertEqual(res2["queries"], phrasings)
+        # Video matching ONLY phrasing #3 ranks because all phrasings were restored!
+        self.assertIn("rp_3", {r["video_id"] for r in res2["results"]})
+
+    def test_skill_md_teacher_rubric_and_neutral_defaults(self) -> None:
+        from ytsift.trusted import load_trusted_channels
+
+        repo_root = Path(__file__).resolve().parent.parent
+        skill_text = (repo_root / "SKILL.md").read_text(encoding="utf-8")
+        skill_l = skill_text.lower()
+        self.assertIn("read the syllabus", skill_l)
+        self.assertIn("ask preferences once", skill_l)
+        self.assertIn("language variations", skill_l)
+        self.assertIn("promising teacher", skill_l)
+        self.assertIn("reject off-topic results", skill_l)
+        self.assertIn("evidence is weak", skill_l)
+        self.assertIn("explains *why*", skill_l)
+        self.assertIn("works through examples", skill_l)
+        self.assertIn("builds on earlier ideas", skill_l)
+        self.assertIn("quote a short verbatim line", skill_l)
+        # Missing config file starts empty (no hardcoded teachers)
+        self.assertEqual(load_trusted_channels(trusted_file=Path(self._tmp.name) / "nonexistent.json"), [])
+        # Unused Invidious caption code is gone from fetch.py
+        fetch_src = (repo_root / "src" / "ytsift" / "fetch.py").read_text(encoding="utf-8")
+        self.assertNotIn("fetch_transcript_invidious", fetch_src)
+        self.assertNotIn("_parse_webvtt", fetch_src)
 
 
 if __name__ == "__main__":

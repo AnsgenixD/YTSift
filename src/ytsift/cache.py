@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 
@@ -32,6 +33,7 @@ def init_db(db_path: str = DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS transcripts (
                 video_id TEXT PRIMARY KEY,
                 title TEXT,
+                channel TEXT,
                 views INTEGER,
                 timestamp INTEGER,
                 lang TEXT,
@@ -42,6 +44,8 @@ def init_db(db_path: str = DB_PATH) -> None:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(transcripts)")}
         if "lang" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN lang TEXT")
+        if "channel" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN channel TEXT")
 
         chunk_cols = {row[1] for row in conn.execute("PRAGMA table_info(transcript_chunks)")}
         if chunk_cols and "lang" not in chunk_cols:
@@ -84,10 +88,14 @@ def init_db(db_path: str = DB_PATH) -> None:
                 lang TEXT,
                 min_views INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL,
+                queries_json TEXT,
                 PRIMARY KEY (query, video_id)
             )
             """
         )
+        pf_cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_fetches)")}
+        if "queries_json" not in pf_cols:
+            conn.execute("ALTER TABLE pending_fetches ADD COLUMN queries_json TEXT")
         # Caches non-English / auto-dubbed track detections with an explicit TTL so repeat
         # English searches don't re-hit YouTube, while `--all-langs` bypasses this table.
         conn.execute(
@@ -149,11 +157,14 @@ def save_query_candidates_state(
     pending_videos: list[dict],
     lang: str | None = "en",
     min_views: int = 0,
+    queries: list[str] | None = None,
     db_path: str = DB_PATH,
 ) -> None:
-    """Persist done & pending candidates for `query`; clears the query if nothing is pending."""
+    """Persist done & pending candidates and all search phrasings for `query`; clears if none pending."""
     now = time.time()
-    meta_keys = ("id", "title", "description", "channel", "duration", "views", "upload_date")
+    meta_keys = ("id", "title", "description", "channel", "duration", "views", "upload_date", "matched_queries")
+    q_list = [q for q in (queries or []) if str(q).strip()] or ([query] if query else [])
+    q_json = json.dumps(q_list, ensure_ascii=False)
     with closing(sqlite3.connect(db_path)) as conn, conn:
         if not pending_videos:
             conn.execute("DELETE FROM pending_fetches WHERE query = ?", (query,))
@@ -165,15 +176,41 @@ def save_query_candidates_state(
                 if not vid:
                     continue
                 slim = {k: v.get(k) for k in meta_keys}
-                rows.append((query, vid, status, json.dumps(slim), lang, int(min_views), now))
+                rows.append((query, vid, status, json.dumps(slim), lang, int(min_views), now, q_json))
         conn.executemany(
             """
             INSERT OR REPLACE INTO pending_fetches
-                (query, video_id, status, metadata_json, lang, min_views, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (query, video_id, status, metadata_json, lang, min_views, updated_at, queries_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
+
+
+def load_saved_query_phrasings(query: str, db_path: str = DB_PATH) -> list[str]:
+    """Restore all saved search phrasings for a pending query."""
+    if not query:
+        return []
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT queries_json FROM pending_fetches
+            WHERE query = ? AND queries_json IS NOT NULL
+            ORDER BY updated_at DESC
+            LIMIT 1
+            """,
+            (query,),
+        ).fetchone()
+    if row and row[0]:
+        try:
+            parsed = json.loads(row[0])
+            if isinstance(parsed, list):
+                cleaned = [str(x).strip() for x in parsed if str(x).strip()]
+                if cleaned:
+                    return cleaned
+        except ValueError:
+            pass
+    return [query]
 
 
 def load_query_candidates_state(
@@ -238,25 +275,40 @@ def list_pending_queries(db_path: str = DB_PATH) -> list[dict]:
                 COUNT(*) AS total_count,
                 MAX(lang) AS lang,
                 MAX(min_views) AS min_views,
-                MAX(updated_at) AS updated_at
+                MAX(updated_at) AS updated_at,
+                MAX(queries_json) AS queries_json
             FROM pending_fetches
             GROUP BY query
             HAVING SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) > 0
             ORDER BY MAX(updated_at) ASC
             """
         ).fetchall()
-    return [
-        {
-            "query": str(r[0]),
-            "pending_count": int(r[1]),
-            "done_count": int(r[2]),
-            "total_count": int(r[3]),
-            "lang": r[4],
-            "min_views": int(r[5] or 0),
-            "updated_at": float(r[6]),
-        }
-        for r in rows
-    ]
+    out: list[dict] = []
+    for r in rows:
+        q_main = str(r[0])
+        phrasings = [q_main]
+        if r[7]:
+            try:
+                parsed = json.loads(r[7])
+                if isinstance(parsed, list):
+                    cleaned = [str(x).strip() for x in parsed if str(x).strip()]
+                    if cleaned:
+                        phrasings = cleaned
+            except ValueError:
+                pass
+        out.append(
+            {
+                "query": q_main,
+                "queries": phrasings,
+                "pending_count": int(r[1]),
+                "done_count": int(r[2]),
+                "total_count": int(r[3]),
+                "lang": r[4],
+                "min_views": int(r[5] or 0),
+                "updated_at": float(r[6]),
+            }
+        )
+    return out
 
 
 def record_and_find_channel_templates(
@@ -332,6 +384,7 @@ def save_cached_transcript(
     params = (
         video["id"],
         video.get("title"),
+        video.get("channel") or None,
         video.get("views"),
         video.get("upload_date"),
         lang,
@@ -342,23 +395,85 @@ def save_cached_transcript(
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             """
-            INSERT OR REPLACE INTO transcripts (video_id, title, views, timestamp, lang, transcript_json)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO transcripts (video_id, title, channel, views, timestamp, lang, transcript_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             params,
         )
 
 
 def update_video_metadata(video: dict, db_path: str = DB_PATH) -> None:
-    """Keep title/views fresh on cache hits since views drive the traction score."""
+    """Keep title/channel/views fresh on cache hits since views & channel drive ranking."""
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
-            "UPDATE transcripts SET title = ?, views = ?, timestamp = COALESCE(?, timestamp) "
+            "UPDATE transcripts SET title = ?, channel = COALESCE(NULLIF(?, ''), channel), "
+            "views = ?, timestamp = COALESCE(?, timestamp) "
             "WHERE video_id = ?",
-            (video.get("title"), video.get("views"), video.get("upload_date"), video["id"]),
+            (video.get("title"), video.get("channel") or "", video.get("views"), video.get("upload_date"), video["id"]),
         )
+
+
+def find_cached_trusted_videos(
+    fts_query: str,
+    trusted_channels: list[str],
+    lang: str | None = "en",
+    db_path: str = DB_PATH,
+    limit: int = 20,
+) -> list[dict]:
+    """Find locally cached videos from trusted channels whose transcripts match `fts_query`."""
+    if not fts_query or not trusted_channels:
+        return []
+    from .trusted import is_trusted_channel
+
+    where_clauses = ["transcript_chunks MATCH ?", "t.channel IS NOT NULL", "t.channel != ''"]
+    params: list[object] = [fts_query]
+    if lang == "en":
+        where_clauses.append("c.lang = ?")
+        params.append("en")
+    elif lang is not None:
+        where_clauses.append("c.lang LIKE ?")
+        params.append(f"{lang}%")
+
+    sql = f"""
+        SELECT DISTINCT t.video_id, t.title, t.channel, t.views, t.timestamp, t.lang
+        FROM transcript_chunks AS c
+        JOIN transcripts AS t ON t.video_id = c.video_id
+        WHERE {" AND ".join(where_clauses)}
+        ORDER BY bm25(transcript_chunks) ASC
+        LIMIT ?
+    """
+    params.append(max(limit * 4, 40))
+    with closing(sqlite3.connect(db_path)) as conn:
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    found: list[dict] = []
+    seen: set[str] = set()
+    for vid, title, channel, views, ts, v_lang in rows:
+        if vid in seen:
+            continue
+        if is_trusted_channel(channel, trusted_channels):
+            seen.add(vid)
+            found.append(
+                {
+                    "id": vid,
+                    "title": title or "",
+                    "description": "",
+                    "channel": channel or "",
+                    "duration": None,
+                    "views": views,
+                    "upload_date": ts,
+                    "lang": v_lang,
+                    "trusted_channel": True,
+                }
+            )
+            if len(found) >= limit:
+                break
+    return found
 
 
 def has_indexed_chunks(video_id: str, db_path: str = DB_PATH) -> bool:
@@ -414,6 +529,233 @@ def index_transcript_chunks(
             """,
             chunks,
         )
+
+
+def _format_timestamp(seconds: int) -> str:
+    m, s = divmod(max(0, int(seconds)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+_SAMPLE_STOPWORDS = {
+    "the", "and", "that", "this", "with", "from", "have", "they", "will", "would",
+    "there", "their", "what", "about", "which", "when", "these", "those", "your",
+    "them", "also", "just", "like", "more", "very", "because", "only", "here", "then",
+    "into", "been", "were", "some", "than", "other", "going", "know", "okay", "right",
+    "want", "make", "take", "come", "look", "need", "good", "well", "yeah", "actually",
+    "really", "thing", "things", "video", "today", "everyone", "welcome", "hello",
+}
+
+
+def _select_teaching_late_window(
+    valid: list[dict],
+    t0: float,
+    t_end: float,
+    span: float,
+    win: float,
+    mid_hi: float,
+    query: str = "",
+    title: str = "",
+) -> tuple[float, float]:
+    """Pick a 1-minute late window from the teaching portion via vocabulary coherence.
+
+    Compares candidate late windows (68%–86% of span, stopping before final outro tail)
+    against the lecture's own core teaching vocabulary (`title + query + 15%..68% body`)
+    so sponsor reads, book/course plugs, and channel outros drop out structurally
+    without hardcoded ad-phrase blocklists.
+    """
+    # Build weighted core teaching vocabulary from title, query, and core body (15%..68%)
+    core_lo = t0 + span * 0.15
+    core_hi = t0 + span * 0.68
+    body_counts: dict[str, int] = {}
+    for s in valid:
+        st = float(s["start"])
+        if core_lo <= st <= core_hi:
+            for tok in re.findall(r"[a-z0-9]{3,}", (s.get("text") or "").lower()):
+                if tok not in _SAMPLE_STOPWORDS:
+                    body_counts[tok] = body_counts.get(tok, 0) + 1
+
+    core_vocab: dict[str, float] = {tok: 1.0 for tok, cnt in body_counts.items() if cnt >= 2}
+    for tok in re.findall(r"[a-z0-9]{2,}", (title or "").lower()):
+        if tok not in _SAMPLE_STOPWORDS:
+            core_vocab[tok] = max(core_vocab.get(tok, 0.0), 2.5)
+    for tok in re.findall(r"[a-z0-9]{2,}", (query or "").lower()):
+        if tok not in _SAMPLE_STOPWORDS:
+            core_vocab[tok] = max(core_vocab.get(tok, 0.0), 3.0)
+
+    # Candidate late anchors inside the late teaching portion (~68%–85% of span on >=5m videos),
+    # keeping clear of final 15% advert/promo/outro tails while never overlapping `middle`.
+    max_hi = max(mid_hi + win, t0 + span * 0.85) if span >= 5.0 * win else t_end
+    candidates: list[tuple[float, float, float]] = []
+    for frac in (0.68, 0.74, 0.80):
+        lo = max(mid_hi, t0 + span * frac - win / 2.0)
+        hi = lo + win
+        if hi > max_hi:
+            hi = max_hi
+            lo = max(mid_hi, hi - win)
+        if hi - lo < win * 0.5:
+            continue
+        if candidates and abs(lo - candidates[-1][0]) < 15.0:
+            continue
+        candidates.append((lo, hi, frac))
+
+    if not candidates:
+        lo = max(mid_hi, t_end - win)
+        return lo, t_end
+
+    if not core_vocab:
+        # Fallback to ~78% anchor when no repeated vocabulary could be extracted
+        chosen = candidates[min(len(candidates) - 1, max(0, len(candidates) - 2))]
+        return chosen[0], chosen[1]
+
+    def _window_coherence(snips: list[dict]) -> float:
+        toks = re.findall(r"[a-z0-9]{2,}", " ".join((s.get("text") or "").lower() for s in snips))
+        if not toks:
+            return 0.0
+        weighted_hits = sum(core_vocab.get(t, 0.0) for t in toks)
+        distinct_hits = len({t for t in toks if t in core_vocab})
+        return (weighted_hits / max(15, len(toks))) + 0.05 * distinct_hits
+
+    scored: list[tuple[float, float, float, float]] = []
+    for lo, hi, frac in candidates:
+        win_snips = [s for s in valid if lo <= float(s["start"]) <= hi]
+        if not win_snips:
+            continue
+        mid_split = (lo + hi) / 2.0
+        first_half = [s for s in win_snips if float(s["start"]) < mid_split]
+        second_half = [s for s in win_snips if float(s["start"]) >= mid_split]
+        whole_coh = _window_coherence(win_snips)
+        if first_half and second_half:
+            # Penalize windows whose second half drops into an outro/sponsor/promo
+            min_half = min(_window_coherence(first_half), _window_coherence(second_half))
+            coherence = 0.55 * whole_coh + 0.45 * min_half
+        else:
+            coherence = whole_coh
+        scored.append((coherence, frac, lo, hi))
+
+    if not scored:
+        lo = max(mid_hi, t_end - win)
+        return lo, t_end
+
+    best_coh = max(x[0] for x in scored)
+    # Among windows that sustain full teaching coherence (>= 88% of peak), prefer the latest one
+    # so we capture genuine late teaching without straddling an outro/advert boundary.
+    qualified = [x for x in scored if x[0] >= best_coh * 0.88]
+    winner = max(qualified, key=lambda x: (x[1], x[0]))
+    return winner[2], winner[3]
+
+
+def get_transcript_samples(
+    video_id: str,
+    sample_sec: float = 60.0,
+    max_sample_chars: int = 1000,
+    db_path: str = DB_PATH,
+    query: str = "",
+    title: str = "",
+) -> list[dict]:
+    """Extract three 1-minute samples from early, middle, and late teaching portions with timestamps.
+
+    For videos shorter than `3 * sample_sec`, partitions cleanly without duplicating text.
+    For videos >= `4 * sample_sec`, selects the late window via core-vocabulary coherence
+    so adverts, promos, and outros are skipped structurally in favor of actual late teaching.
+    """
+    cached = get_cached_transcript(video_id, db_path)
+    if cached is None:
+        return []
+    transcript, _ = cached
+    valid = sorted(
+        (
+            s for s in transcript
+            if isinstance(s, dict) and isinstance(s.get("start"), (int, float)) and (s.get("text") or "").strip()
+        ),
+        key=lambda s: float(s["start"]),
+    )
+    if not valid:
+        return []
+
+    # Trim isolated trailing ASR/music blips separated by >15s of silence from real speech
+    while (
+        len(valid) >= 3
+        and (float(valid[-1]["start"]) - float(valid[-2]["start"])) > 15.0
+        and len((valid[-1].get("text") or "").split()) <= 3
+    ):
+        valid.pop()
+
+    win = max(10.0, float(sample_sec))
+    t0 = float(valid[0]["start"])
+    t_end = max(float(s["start"]) + max(0.0, float(s.get("duration") or 0.0)) for s in valid)
+    span = max(0.0, t_end - t0)
+
+    if span <= win:
+        windows = [("early", t0, t_end, True)]
+    elif span <= 2.0 * win:
+        mid = t0 + span / 2.0
+        windows = [("early", t0, mid, False), ("late", mid, t_end, True)]
+    elif span < 3.0 * win:
+        third = span / 3.0
+        windows = [
+            ("early", t0, t0 + third, False),
+            ("middle", t0 + third, t0 + 2.0 * third, False),
+            ("late", t0 + 2.0 * third, t_end, True),
+        ]
+    else:
+        early_lo, early_hi = t0, t0 + win
+        mid_center = t0 + span * 0.48
+        mid_lo = max(early_hi, mid_center - win / 2.0)
+        mid_hi = mid_lo + win
+        if span >= 4.0 * win:
+            late_lo, late_hi = _select_teaching_late_window(
+                valid, t0=t0, t_end=t_end, span=span, win=win, mid_hi=mid_hi, query=query, title=title
+            )
+        else:
+            late_lo = max(mid_hi, t_end - win)
+            late_hi = t_end
+        windows = [
+            ("early", early_lo, early_hi, False),
+            ("middle", mid_lo, mid_hi, False),
+            ("late", late_lo, late_hi, True),
+        ]
+
+    samples: list[dict] = []
+    used_indices: set[int] = set()
+    for pos, lo, hi, inclusive_hi in windows:
+        picked_idx = [
+            idx for idx, s in enumerate(valid)
+            if idx not in used_indices
+            and (lo <= float(s["start"]) <= hi if inclusive_hi else lo <= float(s["start"]) < hi)
+        ]
+        if not picked_idx:
+            # Sparse captions inside that exact minute: pick nearest unused snippet within a window
+            unused = [idx for idx in range(len(valid)) if idx not in used_indices]
+            if unused:
+                nearest = min(unused, key=lambda idx: abs(float(valid[idx]["start"]) - lo))
+                anchor = float(valid[nearest]["start"])
+                picked_idx = [
+                    idx for idx in unused
+                    if anchor <= float(valid[idx]["start"]) <= anchor + win
+                ]
+        if not picked_idx:
+            continue
+
+        used_indices.update(picked_idx)
+        snips = [valid[idx] for idx in picked_idx]
+        start_s = int(snips[0]["start"])
+        last = snips[-1]
+        end_s = int(float(last["start"]) + max(0.0, float(last.get("duration") or 0.0)))
+        text = re.sub(r"\s+", " ", " ".join((s.get("text") or "").strip() for s in snips)).strip()
+        if max_sample_chars > 0 and len(text) > max_sample_chars:
+            text = text[:max_sample_chars].rsplit(" ", 1)[0] + "..."
+        samples.append(
+            {
+                "position": pos,
+                "start_sec": start_s,
+                "end_sec": end_s,
+                "timestamp": _format_timestamp(start_s),
+                "url": f"https://www.youtube.com/watch?v={video_id}&t={start_s}s",
+                "text": text,
+            }
+        )
+    return samples
 
 
 def get_context_window(

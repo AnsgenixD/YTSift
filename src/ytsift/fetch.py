@@ -1,15 +1,17 @@
 """Search and transcript-fetching layer for `ytsift`.
 
 Zero-setup throttling defenses (no proxies, cookies, or paid APIs required):
-1. Cross-process polite pacing (`~/.cache/ytsift/.last_fetch_ts`) spaces live caption
-   requests slightly even when multiple `ytsift` processes run concurrently.
-2. Shared cooldown marker (`~/.cache/ytsift/.block_until`): once YouTube trips
-   `IpBlocked` / `RequestBlocked`, subsequent calls within 120s skip live YouTube
-   caption hits so they don't extend the IP ban.
-3. Optional local Invidious captions fallback (`/api/v1/captions/<id>`) when
-   `youtube-transcript-api` is throttled and a local Invidious instance is running.
-4. Permanent misses (`TranscriptsDisabled`, `NoTranscriptFound`, etc.) are cached as
-   `[]` / `lang="none"`; transient network/IP blocks are NEVER cached in SQLite.
+1. Strict cross-process serialization (`~/.cache/ytsift/.live_fetch.lock`) plus an
+   uncapped configurable gap (`5–10s` by default via `~/.cache/ytsift/.last_fetch_ts`)
+   so only one live caption fetch runs at a time across all processes.
+2. Immediate first-block cooldown (`~/.cache/ytsift/.block_until`): the first
+   `IpBlocked` / `RequestBlocked` stops all live fetching and sets a file-locked
+   cooldown (`15m -> 30m -> 60m` on repeats) that stale successes cannot clear.
+3. Permanent misses (`TranscriptsDisabled`, `NoTranscriptFound`, etc.) are cached as
+   `[]` / `lang="none"`; non-English skips are cached in `non_english_skips` with an
+   expiry (bypassed by `--all-langs`); transient network/IP blocks are never cached.
+4. Per-hop structured HTTP logging (`watch_html`, `innertube_player`, `timedtext`)
+   with a shared multi-hop deadline and worker-exit-before-lock-release guarantee.
 """
 from __future__ import annotations
 
@@ -19,7 +21,6 @@ import json
 import os
 from pathlib import Path
 import random
-import re
 import sys
 import threading
 import time
@@ -79,11 +80,6 @@ PERMANENT_TRANSCRIPT_ERRORS = (
     VideoUnplayable,
     StopIteration,
 )
-
-_VTT_TIME_RE = re.compile(
-    r"^(?:(\d{2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{2}):)?(\d{2}):(\d{2})[.,](\d{3})"
-)
-_TAG_RE = re.compile(r"<[^>]+>")
 
 
 def log(msg: str, quiet: bool = False) -> None:
@@ -472,98 +468,7 @@ def search_with_ytdlp(query: str, max_results: int = 12) -> list[dict]:
     ]
 
 
-# --- Transcript backends ---
-
-def _parse_webvtt(vtt_text: str) -> list[dict]:
-    """Minimal WebVTT parser returning `[{text, start, duration}, ...]`."""
-    snippets: list[dict] = []
-    lines = vtt_text.splitlines()
-    i = 0
-    while i < len(lines):
-        m = _VTT_TIME_RE.match(lines[i].strip())
-        if not m:
-            i += 1
-            continue
-        start = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + int(m.group(4)) / 1000.0
-        end = int(m.group(5) or 0) * 3600 + int(m.group(6)) * 60 + int(m.group(7)) + int(m.group(8)) / 1000.0
-        i += 1
-        cue_lines: list[str] = []
-        while i < len(lines) and lines[i].strip():
-            cue_lines.append(_TAG_RE.sub("", lines[i]).strip())
-            i += 1
-        text = " ".join(x for x in cue_lines if x).strip()
-        if text and (not snippets or snippets[-1]["text"] != text):
-            snippets.append({"text": text, "start": start, "duration": max(0.0, end - start)})
-    return snippets
-
-
-def fetch_transcript_invidious(
-    video_id: str,
-    base_url: str = INVIDIOUS_BASE,
-    log_path: str | Path | None = None,
-) -> tuple[list[dict], str] | None:
-    """Best-effort local Invidious `/api/v1/captions/<id>` fallback."""
-    t0 = time.perf_counter()
-    try:
-        with urllib.request.urlopen(f"{base_url}/api/v1/captions/{video_id}", timeout=4) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        captions = data.get("captions") or []
-        if not captions:
-            log_event(
-                step="invidious_captions",
-                status="empty",
-                video_id=video_id,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                log_path=log_path,
-            )
-            return None
-        chosen = next(
-            (c for c in captions if str(c.get("language_code", "")).startswith("en")),
-            captions[0],
-        )
-        rel_url = chosen.get("url")
-        if not rel_url:
-            log_event(
-                step="invidious_captions",
-                status="empty",
-                video_id=video_id,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                log_path=log_path,
-            )
-            return None
-        cap_url = rel_url if rel_url.startswith("http") else f"{base_url}{rel_url}"
-        with urllib.request.urlopen(cap_url, timeout=5) as resp:
-            vtt = resp.read().decode("utf-8", errors="replace")
-        snippets = _parse_webvtt(vtt)
-        if not snippets:
-            log_event(
-                step="invidious_captions",
-                status="empty",
-                video_id=video_id,
-                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                log_path=log_path,
-            )
-            return None
-        lang = chosen.get("language_code") or "en"
-        log_event(
-            step="invidious_captions",
-            status="ok",
-            video_id=video_id,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            detail=f"lang={lang} snippets={len(snippets)}",
-            log_path=log_path,
-        )
-        return snippets, lang
-    except Exception as exc:
-        log_event(
-            step="invidious_captions",
-            status="error",
-            video_id=video_id,
-            error=exc,
-            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            log_path=log_path,
-        )
-        return None
+# --- Transcript backend ---
 
 
 def select_transcript_track(all_tracks: list, english_only: bool = True) -> tuple[object | None, str]:
@@ -680,10 +585,8 @@ async def fetch_one(
     fetch_timeout: float = 6.0,
     db_path: str = DB_PATH,
     quiet: bool = False,
-    invidious_up: bool = False,
     skip_live_youtube: bool = False,
     english_only: bool = True,
-    invidious_cap_state: dict | None = None,
     fetch_gap_min: float = DEFAULT_FETCH_GAP_MIN,
     fetch_gap_max: float = DEFAULT_FETCH_GAP_MAX,
     pacing_file: Path = _PACING_FILE,
@@ -1025,7 +928,6 @@ async def fetch_candidates(
         log_event(step="ytdlp_search", status="ok", detail=f"candidates={len(videos)}", log_path=log_path)
 
     sem = asyncio.Semaphore(1)  # Strictly one live fetch at a time
-    inv_cap_state: dict = {"broken": False}
     await asyncio.gather(
         *(
             fetch_one(
@@ -1034,9 +936,7 @@ async def fetch_candidates(
                 fetch_timeout=fetch_timeout,
                 db_path=db_path,
                 quiet=quiet,
-                invidious_up=inv_up,
                 skip_live_youtube=in_cd,
-                invidious_cap_state=inv_cap_state,
                 fetch_gap_min=fetch_gap_min,
                 fetch_gap_max=fetch_gap_max,
                 cooldown_file=cooldown_file,
