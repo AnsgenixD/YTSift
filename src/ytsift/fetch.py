@@ -21,11 +21,13 @@ from pathlib import Path
 import random
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import requests
 from youtube_transcript_api import (
     NoTranscriptFound,
     TranscriptsDisabled,
@@ -54,8 +56,9 @@ INVIDIOUS_BASE = os.environ.get("YTSIFT_INVIDIOUS_URL", "http://127.0.0.1:3000")
 _STATE_DIR = Path.home() / ".cache" / "ytsift"
 _PACING_FILE = _STATE_DIR / ".last_fetch_ts"
 _COOLDOWN_FILE = _STATE_DIR / ".block_until"
-_MIN_LIVE_SPACING_SEC = 0.25
-_BLOCK_COOLDOWN_SEC = 120.0
+_MIN_LIVE_SPACING_SEC = 0.60
+_COOLDOWN_STEPS_SEC = (30.0, 60.0, 120.0)
+_THREAD_LOCAL = threading.local()
 
 PERMANENT_TRANSCRIPT_ERRORS = (
     TranscriptsDisabled,
@@ -90,33 +93,79 @@ def _pace_live_fetch() -> float:
             f.seek(0)
             raw = f.read().strip()
             last_ts = float(raw) if raw else 0.0
-            next_slot = max(now, last_ts + _MIN_LIVE_SPACING_SEC + random.uniform(0.05, 0.15))
+            next_slot = max(now, last_ts + _MIN_LIVE_SPACING_SEC + random.uniform(0.15, 0.35))
             wait_sec = max(0.0, next_slot - now)
             f.seek(0)
             f.truncate()
             f.write(f"{next_slot:.4f}")
             f.flush()
     except OSError:
-        return random.uniform(0.05, 0.15)
-    return min(wait_sec, 2.0)
+        return random.uniform(0.15, 0.35)
+    return min(wait_sec, 3.0)
+
+
+def _read_cooldown_state() -> tuple[float, int]:
+    try:
+        raw = _COOLDOWN_FILE.read_text(encoding="utf-8").strip()
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            return float(data.get("until", 0.0)), int(data.get("level", 0))
+        return float(raw), 1
+    except (OSError, ValueError, TypeError):
+        return 0.0, 0
 
 
 def is_in_cooldown() -> bool:
-    """Return True if a recent `IpBlocked` set a shared cooldown window."""
-    try:
-        until_ts = float(_COOLDOWN_FILE.read_text(encoding="utf-8").strip())
-        return time.time() < until_ts
-    except (OSError, ValueError):
-        return False
+    """Return True if a recent `IpBlocked` set a shared adaptive cooldown window."""
+    until_ts, _ = _read_cooldown_state()
+    return time.time() < until_ts
 
 
-def set_cooldown(seconds: float = _BLOCK_COOLDOWN_SEC) -> None:
-    """Record a short shared cooldown so back-to-back calls don't extend an IP ban."""
+def set_cooldown(seconds: float | None = None) -> float:
+    """Record an adaptive cooldown (30s -> 60s -> 120s) so back-to-back calls don't extend an IP ban."""
+    _, prev_level = _read_cooldown_state()
+    next_level = min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level)
+    duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[next_level]
     try:
         _STATE_DIR.mkdir(parents=True, exist_ok=True)
-        _COOLDOWN_FILE.write_text(f"{time.time() + seconds:.2f}", encoding="utf-8")
+        payload = {"until": round(time.time() + duration, 2), "level": min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level + 1)}
+        _COOLDOWN_FILE.write_text(json.dumps(payload), encoding="utf-8")
     except OSError:
         pass
+    return duration
+
+
+def clear_cooldown() -> None:
+    """Reset adaptive cooldown once a live YouTube caption fetch succeeds."""
+    try:
+        if _COOLDOWN_FILE.exists():
+            _COOLDOWN_FILE.unlink()
+    except OSError:
+        pass
+
+
+class _TimeoutSession(requests.Session):
+    """`requests.Session` enforcing a hard connect/read timeout on every call so hung
+    YouTube sockets never outlive `asyncio.wait_for` and block process exit."""
+
+    def __init__(self, timeout: float = 5.0) -> None:
+        super().__init__()
+        self._default_timeout = timeout
+
+    def request(self, method: str, url: str, **kwargs):
+        kwargs.setdefault("timeout", (3.0, self._default_timeout))
+        return super().request(method, url, **kwargs)
+
+
+def _get_ytt_api(timeout: float = 5.0) -> YouTubeTranscriptApi:
+    """Reuse a thread-local `_TimeoutSession` (HTTP keep-alive + cookies + hard timeout)."""
+    api = getattr(_THREAD_LOCAL, "ytt_api", None)
+    if api is None:
+        session = _TimeoutSession(timeout=timeout)
+        session.headers.update({"Accept-Language": "en-US,en;q=0.9"})
+        api = YouTubeTranscriptApi(http_client=session)
+        _THREAD_LOCAL.ytt_api = api
+    return api
 
 
 # --- Search backends ---
@@ -246,16 +295,89 @@ def fetch_transcript_invidious(video_id: str, base_url: str = INVIDIOUS_BASE) ->
         return None
 
 
-def fetch_transcript_api(video_id: str) -> tuple[list[dict], str]:
-    ytt_api = YouTubeTranscriptApi()
-    try:
-        transcript = ytt_api.fetch(video_id, languages=["en"])
-        return transcript.to_raw_data(), (getattr(transcript, "language_code", None) or "en")
-    except NoTranscriptFound:
-        transcript_list = ytt_api.list(video_id)
-        first_available = next(iter(transcript_list))
-        lang = getattr(first_available, "language_code", None) or "unknown"
-        return first_available.fetch().to_raw_data(), lang
+def select_transcript_track(all_tracks: list, english_only: bool = True) -> tuple[object | None, str]:
+    """Structurally distinguish native English audio from YouTube AI auto-dubs.
+
+    YouTube's ASR emits exact 2-letter `en` for English-spoken videos (even when
+    auto-dubbed outward into 18 other languages), whereas non-English videos auto-dubbed
+    into English carry regional `en-US`/`en-GB` (`is_generated=True`) alongside a native
+    2-letter non-English ASR track (`hi`, `es`, `ta`, ...) and NO exact `en` track.
+    """
+    if not all_tracks:
+        raise StopIteration("No transcript tracks")
+
+    manual_en = [t for t in all_tracks if not t.is_generated and t.language_code.lower().startswith("en")]
+    native_en_asr = [t for t in all_tracks if t.is_generated and t.language_code.lower() == "en"]
+    regional_en_asr = [
+        t for t in all_tracks
+        if t.is_generated and t.language_code.lower().startswith("en-")
+    ]
+    other_asr = [
+        t for t in all_tracks
+        if t.is_generated and not t.language_code.lower().startswith("en")
+    ]
+
+    # Case 1: Native 2-letter `en` ASR present -> genuine English audio.
+    # Prefer manual English track for cleaner punctuation if creator uploaded one too.
+    if native_en_asr:
+        chosen = manual_en[0] if manual_en else native_en_asr[0]
+        return chosen, "en"
+
+    # Case 2: Manual English track with NO competing non-English ASR track -> genuine English.
+    if manual_en and not other_asr:
+        return manual_en[0], "en"
+
+    # Case 3: Only regional auto-generated `en-*` (e.g. `en-US`) alongside non-English ASR
+    # (e.g. `hi`) -> YouTube AI auto-dub over non-English original audio!
+    if regional_en_asr and other_asr:
+        native_code = other_asr[0].language_code
+        if english_only:
+            return None, f"non_en:dubbed_from_{native_code}"
+        return regional_en_asr[0], f"dub:{regional_en_asr[0].language_code}"
+
+    # Case 4: Manual English over non-English ASR (translated subs on non-English audio)
+    if manual_en and other_asr:
+        native_code = other_asr[0].language_code
+        if english_only:
+            return None, f"non_en:subtitled_from_{native_code}"
+        return manual_en[0], f"sub:{manual_en[0].language_code}"
+
+    # Case 5: Regional `en-*` with NO other language tracks at all -> English audio.
+    if regional_en_asr:
+        return regional_en_asr[0], "en"
+
+    # Case 6: Purely non-English video.
+    first = all_tracks[0]
+    lang = getattr(first, "language_code", None) or "unknown"
+    if english_only:
+        return None, f"non_en:{lang}"
+    return first, lang
+
+
+def fetch_transcript_api(
+    video_id: str,
+    english_only: bool = True,
+    timeout: float = 5.0,
+) -> tuple[list[dict], str]:
+    """Fetch transcript in a single `.list()` call using a reused HTTP session.
+
+    Uses structural track analysis (`select_transcript_track`) plus Zipfian English
+    function-word verification to reject YouTube AI auto-dubs and mis-tagged ASR tracks
+    without maintaining word blocklists.
+    """
+    from .rank import is_spoken_english_text
+
+    ytt_api = _get_ytt_api(timeout=timeout)
+    all_tracks = list(ytt_api.list(video_id))
+    track, resolved_lang = select_transcript_track(all_tracks, english_only=english_only)
+    if track is None:
+        return [], resolved_lang
+
+    snippets = track.fetch().to_raw_data()
+    if english_only and resolved_lang == "en" and not is_spoken_english_text(snippets):
+        # Catches non-English audio where YouTube ASR was mis-set to `en` (garbled phonetics)
+        return [], "non_en:asr_mismatch"
+    return snippets, resolved_lang
 
 
 async def fetch_one(
@@ -266,6 +388,8 @@ async def fetch_one(
     quiet: bool = False,
     invidious_up: bool = False,
     skip_live_youtube: bool = False,
+    english_only: bool = True,
+    invidious_cap_state: dict | None = None,
 ) -> dict:
     # 1. Cache check on the main loop (safe, instant, no SQLite lock contention)
     cached = get_cached_transcript(video["id"], db_path=db_path)
@@ -279,10 +403,24 @@ async def fetch_one(
             index_transcript_chunks(video["id"], transcript, lang=lang, db_path=db_path)
         return video
 
+    def _can_try_invidious_caps() -> bool:
+        if not invidious_up:
+            return False
+        if invidious_cap_state is not None and invidious_cap_state.get("broken"):
+            return False
+        return True
+
+    async def _try_invidious_caps() -> tuple[list[dict], str] | None:
+        res = await asyncio.to_thread(fetch_transcript_invidious, video["id"])
+        if res is None and invidious_cap_state is not None:
+            # Stop hammering local Invidious /api/v1/captions if it returns HTTP 500/empty
+            invidious_cap_state["broken"] = True
+        return res
+
     # 2. If in shared cooldown after a recent IpBlocked, skip direct YouTube requests
     if skip_live_youtube:
-        if invidious_up:
-            inv_cap = await asyncio.to_thread(fetch_transcript_invidious, video["id"])
+        if _can_try_invidious_caps():
+            inv_cap = await _try_invidious_caps()
             if inv_cap is not None:
                 transcript, lang = inv_cap
                 video["transcript"] = transcript
@@ -305,9 +443,21 @@ async def fetch_one(
                 await asyncio.sleep(wait_sec)
             vid_start = time.perf_counter()
             transcript, lang = await asyncio.wait_for(
-                asyncio.to_thread(fetch_transcript_api, video["id"]),
+                asyncio.to_thread(fetch_transcript_api, video["id"], english_only, max(2.0, fetch_timeout - 0.5)),
                 timeout=fetch_timeout,
             )
+        clear_cooldown()
+        if lang.startswith("non_en:"):
+            native_lang = lang.split(":", 1)[1]
+            video["transcript"] = []
+            video["lang"] = native_lang
+            video["fetch_status"] = "skipped:non_en_track"
+            log(
+                f"  [{video['id']}] non-English track ({native_lang}, skipped download) in {time.perf_counter() - vid_start:.2f}s",
+                quiet=quiet,
+            )
+            return video
+
         video["transcript"] = transcript
         video["lang"] = lang
         video["fetch_status"] = "fetched"
@@ -332,9 +482,9 @@ async def fetch_one(
         video["fetch_status"] = "cancelled_early"
         raise
     except Exception as exc:
-        # Before giving up on a throttled video, try local Invidious captions once if up
-        if invidious_up and type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
-            inv_cap = await asyncio.to_thread(fetch_transcript_invidious, video["id"])
+        # Before giving up on a throttled video, try local Invidious captions once if healthy
+        if _can_try_invidious_caps() and type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
+            inv_cap = await _try_invidious_caps()
             if inv_cap is not None:
                 transcript, lang = inv_cap
                 video["transcript"] = transcript
@@ -361,7 +511,7 @@ async def fetch_one(
 async def fetch_candidates(
     query: str,
     max_results: int = 12,
-    max_concurrency: int = 3,
+    max_concurrency: int = 2,
     fetch_timeout: float = 6.0,
     db_path: str = DB_PATH,
     quiet: bool = False,

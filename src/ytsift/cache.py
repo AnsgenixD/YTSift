@@ -7,6 +7,7 @@ queries run locally in milliseconds without re-hitting YouTube.
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,71 @@ def init_db(db_path: str = DB_PATH) -> None:
             )
             """
         )
+        # Tracks normalized description sentences per channel across videos so repeated
+        # channel templates/bios are detected mathematically (zero hardcoded phrase lists).
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS channel_sentence_fingerprints (
+                channel TEXT NOT NULL,
+                sentence_hash TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                PRIMARY KEY (channel, sentence_hash, video_id)
+            )
+            """
+        )
+
+
+def record_and_find_channel_templates(
+    channel_sentences: list[tuple[str, str, str]],
+    db_path: str = DB_PATH,
+    min_videos: int = 2,
+) -> set[tuple[str, str]]:
+    """Record `(channel, sentence_norm, video_id)` observations and return the set of
+    `(channel, sentence_norm)` pairs that repeat across `>= min_videos` distinct videos
+    from the same channel (proven boilerplate templates).
+    """
+    if not channel_sentences:
+        return set()
+    rows = []
+    hash_to_norm: dict[tuple[str, str], str] = {}
+    channels: set[str] = set()
+    for ch, norm, vid in channel_sentences:
+        if not ch or not norm or not vid:
+            continue
+        ch_key = ch.strip().lower()
+        h = hashlib.blake2b(norm.encode("utf-8"), digest_size=12).hexdigest()
+        rows.append((ch_key, h, vid))
+        hash_to_norm[(ch_key, h)] = norm
+        channels.add(ch_key)
+
+    if not rows:
+        return set()
+
+    templates: set[tuple[str, str]] = set()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO channel_sentence_fingerprints (channel, sentence_hash, video_id)
+            VALUES (?, ?, ?)
+            """,
+            rows,
+        )
+        placeholders = ",".join("?" for _ in channels)
+        found = conn.execute(
+            f"""
+            SELECT channel, sentence_hash
+            FROM channel_sentence_fingerprints
+            WHERE channel IN ({placeholders})
+            GROUP BY channel, sentence_hash
+            HAVING COUNT(DISTINCT video_id) >= ?
+            """,
+            [*channels, min_videos],
+        ).fetchall()
+        for ch_key, h in found:
+            norm = hash_to_norm.get((ch_key, h))
+            if norm is not None:
+                templates.add((ch_key, norm))
+    return templates
 
 
 def get_cached_transcript(video_id: str, db_path: str = DB_PATH) -> tuple[list[dict], str] | None:

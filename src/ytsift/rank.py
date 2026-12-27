@@ -23,19 +23,36 @@ STOPWORDS = {
     "i", "me", "my", "you", "s", "about", "video", "videos", "explain", "explained",
 }
 
-_NON_EN_AUDIO_RE = re.compile(
-    r"\b("
-    r"in\s+hindi|hindi\s+tutorial|hindi\s*/\s*urdu|urdu\s*/\s*hindi|in\s+urdu|"
-    r"in\s+tamil|in\s+telugu|in\s+bengali|in\s+bangla|in\s+malayalam|"
-    r"in\s+kannada|in\s+marathi|in\s+gujarati|in\s+punjabi|"
-    r"in\s+spanish|en\s+espa[ñn]ol|in\s+french|in\s+german|in\s+arabic|"
-    r"in\s+portuguese|in\s+russian|in\s+japanese|in\s+korean"
-    r")\b|\[\s*hindi\s*\]|\(\s*hindi\s*\)",
+# Closed ISO-639 language-name set (used purely as a pre-fetch/metadata optimization
+# when the user's query did not ask for that language — never ad-hoc phrase blacklists).
+_ISO_NON_EN_LANGS = {
+    "hindi", "hinglish", "urdu", "tamil", "tanglish", "telugu", "bengali", "bangla",
+    "malayalam", "kannada", "marathi", "gujarati", "punjabi", "odia", "assamese",
+    "español", "espanol", "deutsch", "français", "francais", "português", "portugues",
+}
+
+_ISO_LANG_TOKEN_RE = re.compile(
+    r"(?:^|[\s#/|(\[\-_:,])("
+    + "|".join(sorted(_ISO_NON_EN_LANGS))
+    + r")(?=$|[\s#/|)\]\-_.,:!])",
     re.IGNORECASE,
 )
 
-# Non-Latin scripts in a video title strongly indicate non-English audio
+# Non-Latin Unicode scripts in a video title structurally indicate non-English language.
 _NON_LATIN_SCRIPT_RE = re.compile(r"[\u0900-\u0DFF\u0600-\u06FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]")
+
+# Top ~75 English grammatical function words (Zipf's Law backbone).
+# In genuine spoken English lectures these make up ~31-55% of all tokens;
+# garbled ASR over non-English audio or Romanized non-English drops well below 18%.
+_ENGLISH_FUNCTION_WORDS = {
+    "the", "be", "to", "of", "and", "a", "in", "that", "have", "i", "it", "for",
+    "not", "on", "with", "he", "as", "you", "do", "at", "this", "but", "his", "by",
+    "from", "they", "we", "say", "her", "she", "or", "an", "will", "my", "one",
+    "all", "would", "there", "their", "what", "so", "up", "out", "if", "about",
+    "who", "get", "which", "go", "me", "is", "are", "was", "were", "been", "has",
+    "can", "here", "now", "then", "into", "when", "these", "those", "our", "your",
+    "them", "also", "just", "like", "how", "more", "very", "because", "only",
+}
 
 
 def query_tokens(query: str) -> list[str]:
@@ -54,15 +71,52 @@ def build_fts5_or_query(query: str) -> str:
 _build_fts5_or_query = build_fts5_or_query
 
 
-def looks_non_english_spoken(title: str = "", description: str = "", channel: str = "") -> bool:
-    """Detect non-English-spoken lectures that happen to carry English captions."""
+def is_spoken_english_text(
+    snippets: list[dict],
+    min_tokens: int = 35,
+    min_latin_ratio: float = 0.75,
+    min_function_ratio: float = 0.18,
+) -> bool:
+    """Linguistic check via Zipfian English function-word density & Latin script ratio.
+
+    Catches videos where YouTube's ASR mis-tags non-English speech as `en` (producing
+    garbled phonetics or Romanized non-English) without any word blocklists.
+    """
+    text = " ".join((s.get("text") or "") for s in snippets[:120]).lower()
+    all_toks = re.findall(r"\w+", text, flags=re.UNICODE)
+    if len(all_toks) < min_tokens:
+        return True  # Too short to judge statistically
+    latin_words = re.findall(r"[a-z]+", text)
+    if (len(latin_words) / len(all_toks)) < min_latin_ratio:
+        return False
+    fn_hits = sum(1 for w in latin_words if w in _ENGLISH_FUNCTION_WORDS)
+    return (fn_hits / len(all_toks)) >= min_function_ratio
+
+
+def looks_non_english_spoken(
+    title: str = "",
+    description: str = "",
+    channel: str = "",
+    query: str = "",
+) -> bool:
+    """Structural non-English signal check using Unicode script & closed ISO-639 tags.
+
+    Note: The primary defense against Hindi/non-English lectures with English captions
+    is structural YouTube track detection in `fetch.py` (`en-US` auto-dub vs native `en`)
+    plus `is_spoken_english_text()`. This metadata check avoids wasting live caption calls
+    on explicitly non-English titles/scripts (unless the query asks for that language).
+    """
+    q_lower = (query or "").lower()
     title_str = title or ""
     if _NON_LATIN_SCRIPT_RE.search(title_str):
         return True
-    if _NON_EN_AUDIO_RE.search(title_str):
-        return True
-    if _NON_EN_AUDIO_RE.search((description or "")[:250]):
-        return True
+
+    for text in (title_str, (description or "")[:250], channel or ""):
+        if not text:
+            continue
+        for m in _ISO_LANG_TOKEN_RE.finditer(text):
+            if m.group(1).lower() not in q_lower:
+                return True
     return False
 
 
@@ -80,7 +134,12 @@ def search_transcript_chunks(
     where_clauses = ["transcript_chunks MATCH ?"]
     params: list[object] = [fts_query]
 
-    if lang is not None:
+    if lang == "en":
+        # Structural filter: genuine native/manual English is normalized to exact `en`.
+        # Regional auto-generated dubs (`en-US` over Hindi/Spanish audio) are excluded!
+        where_clauses.append("c.lang = ?")
+        params.append("en")
+    elif lang is not None:
         where_clauses.append("c.lang LIKE ?")
         params.append(f"{lang}%")
 

@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max characters per transcript excerpt (0 = unlimited, default: 1800)",
     )
     p.add_argument("--timeout", type=float, default=6.0, help="Per-video transcript fetch timeout in seconds (default: 6.0)")
-    p.add_argument("--concurrency", type=int, default=3, help="Max concurrent transcript fetches (default: 3)")
+    p.add_argument("--concurrency", type=int, default=2, help="Max concurrent transcript fetches (default: 2)")
     p.add_argument("--min-views", type=int, default=0, metavar="N", help="Filter out videos with fewer than N views (e.g. --min-views 1000)")
     p.add_argument(
         "--early-exit",

@@ -52,7 +52,7 @@ Standard YouTube search operators work upstream during candidate retrieval:
 - Add `lecture`, `MIT`, or `course` for deep academic explanations.
 - Add `tutorial` or `walkthrough` for hands-on coding.
 - Add `vs` for comparisons (`RISC vs CISC`, `Harvard vs Von Neumann`).
-- Keep `-m` (`--max-results`) at `8–12` when running multiple queries in one session; `ytsift` includes a built-in `IpBlocked` circuit breaker, so hitting 2 consecutive blocks automatically routes remaining videos to clean metadata fallback.
+- Keep `-m` (`--max-results`) at `6–10` when running multi-query study plans (5+ queries in one session). `ytsift` pre-filters non-English titles and `< --min-views` videos *before* touching YouTube's caption endpoint, paces live fetches across processes, and uses an adaptive cooldown (`30s → 60s → 120s`) if `IpBlocked` trips.
 - For mainstream topics (JS, Python, OS, DSA), pass `--min-views 1000` (or `5000`) to guarantee zero 1–30 view reuploads slip into the top 3.
 
 ---
@@ -115,7 +115,7 @@ Before recommending videos or summarizing an excerpt to the user, check four sig
 | `--window-sec` | `180` | Excerpt window in seconds around winning timestamp (`0` = full) |
 | `--max-chars` | `1800` | Max characters per `excerpt` (`0` = unlimited) |
 | `--timeout` | `6.0` | Per-video transcript fetch timeout in seconds |
-| `--concurrency` | `3` | Max concurrent caption fetches (lower = gentler on YouTube IP limits) |
+| `--concurrency` | `2` | Max concurrent caption fetches (lower = gentler on YouTube IP limits) |
 | `--min-views` | `0` | Hard filter dropping videos below `N` views (e.g. `--min-views 1000`) |
 | `--early-exit` | `None` | Cancel remaining slow fetches once `HITS` confident matches arrive |
 | `--moments` | `1` | Max distinct timestamped moments (`>= 90s` apart) per video |

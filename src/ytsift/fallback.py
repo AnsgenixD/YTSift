@@ -1,10 +1,12 @@
 """Metadata BM25 fallback when live YouTube caption fetches are transiently blocked.
 
-Provides:
-- Weighted FTS5 BM25 over `(title, description, channel)` with a token-coverage floor
-  so small fallback pools never collapse to `bm25_score: 0.0`.
-- Promo/social/coupon boilerplate stripping for clean excerpts.
-- YouTube chapter timestamp parsing (`01:32 Block Scope`) for deep `&t=...s` links.
+Zero word/phrase blocklists — engineered structurally from IR principles:
+1. Syntax-only normalization: strips raw URLs, `@handles`, and hashtag bursts (pure syntax).
+2. Cross-video channel template fingerprinting (SQLite): any sentence repeating across >=2
+   videos from the same channel is mathematically identified as boilerplate and dropped.
+3. Positive query-anchored extractive scoring: scores remaining sentences by query-token
+   overlap density; if zero sentences discuss the query, falls back cleanly to matched
+   YouTube chapter timestamps or the video title instead of echoing generic channel bios.
 """
 from __future__ import annotations
 
@@ -12,18 +14,48 @@ from contextlib import closing
 import re
 import sqlite3
 
+from .cache import DB_PATH, record_and_find_channel_templates
 from .fetch import search_with_ytdlp
 from .rank import build_fts5_or_query, query_tokens, score_blend_results
 
-_PROMO_LINE_RE = re.compile(
-    r"(https?://\S+|www\.\S+|@\w+|"
-    r"\b(instagram|twitter|facebook|discord|telegram|linkedin|tiktok|patreon|udemy|coursera|"
-    r"coupon|discount|limited\s+time|use\s+code|affiliate|sponsor|subscribe|follow\s+me|"
-    r"like\s+and\s+share|check\s+out|join\s+my|buy\s+me\s+a\s+coffee|%\s*off)\b)",
-    re.IGNORECASE,
-)
-
+# Pure syntax patterns (URLs, handles, chapter timestamps, sentence splits) — NO phrase blocklists
+_URL_OR_HANDLE_RE = re.compile(r"(?:https?://\S+|www\.\S+|@\w+)")
 _CHAPTER_RE = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—:|]?\s*(.+?)\s*$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _normalize_sentence(text: str) -> str:
+    """Canonical lowercase token string used for cross-video channel boilerplate detection."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _is_prose_sentence(text: str) -> bool:
+    """Syntax-only prose check: rejects URL-only lines, dividers, and hashtag spam."""
+    stripped = _URL_OR_HANDLE_RE.sub("", text).strip()
+    words = stripped.split()
+    if len(words) < 4:
+        return False
+    hash_words = sum(1 for w in words if w.startswith("#"))
+    if hash_words / len(words) >= 0.4:
+        return False
+    alpha_chars = sum(1 for ch in stripped if ch.isalpha())
+    return (alpha_chars / max(1, len(stripped))) >= 0.55
+
+
+def _extract_prose_sentences(description: str) -> list[str]:
+    sentences: list[str] = []
+    for raw_line in (description or "").splitlines():
+        line = raw_line.strip()
+        if not line or _CHAPTER_RE.match(line):
+            continue
+        for sent in _SENTENCE_SPLIT_RE.split(line):
+            sent = sent.strip()
+            if _is_prose_sentence(sent):
+                # Strip inline trailing URLs while preserving clean prose
+                cleaned = re.sub(r"\s+", " ", _URL_OR_HANDLE_RE.sub("", sent)).strip(" -:|")
+                if len(cleaned.split()) >= 4:
+                    sentences.append(cleaned)
+    return sentences
 
 
 def find_best_chapter(description: str, q_tokens: list[str]) -> tuple[int, str] | None:
@@ -42,30 +74,68 @@ def find_best_chapter(description: str, q_tokens: list[str]) -> tuple[int, str] 
         label = m.group(4).strip()
         if not label or mins >= 60 or secs >= 60:
             continue
-        hits = sum(1 for t in q_tokens if t in label.lower())
+        label_l = label.lower()
+        hits = sum(1 for t in q_tokens if t in label_l)
         if hits > best_score:
             best_score = hits
             best = (hours * 3600 + mins * 60 + secs, label)
     return best
 
 
-def clean_description_excerpt(description: str, fallback: str = "") -> str:
-    """Strip URLs, social handles, chapter markers, and promo/coupon lines."""
+def clean_description_excerpt(
+    description: str,
+    fallback: str = "",
+    q_tokens: list[str] | None = None,
+    channel: str = "",
+    boilerplate_templates: set[tuple[str, str]] | None = None,
+) -> str:
+    """Positively extract query-relevant, non-template sentences from a video description.
+
+    Drops:
+    1. Non-prose syntax (URLs, dividers, hashtag clouds, chapter lines).
+    2. Sentences mathematically identified as channel templates (`boilerplate_templates`).
+    3. Sentences with zero overlap against `q_tokens` (automatically excludes any channel bio,
+       promo blurb, or social plug regardless of phrasing!).
+    """
     if not description:
         return fallback.strip()
-    clean_lines: list[str] = []
-    for raw_line in description.splitlines():
-        line = raw_line.strip()
-        if not line or _PROMO_LINE_RE.search(line) or _CHAPTER_RE.match(line):
-            continue
-        if len(re.sub(r"[^A-Za-z0-9]", "", line)) < 3:
-            continue
-        clean_lines.append(line)
-    cleaned = " ".join(clean_lines).strip()
-    return cleaned if cleaned else fallback.strip()
+
+    ch_key = (channel or "").strip().lower()
+    templates = boilerplate_templates or set()
+    candidates = [
+        s for s in _extract_prose_sentences(description)
+        if (ch_key, _normalize_sentence(s)) not in templates
+    ]
+    if not candidates:
+        return fallback.strip()
+
+    if q_tokens:
+        scored: list[tuple[float, int, str]] = []
+        for idx, sent in enumerate(candidates):
+            s_words = set(re.findall(r"\w+", sent.lower()))
+            # Prefix match handles simple plurals/stems (e.g. register <-> registers)
+            hits = sum(
+                1 for t in q_tokens
+                if t in s_words or (len(t) >= 4 and any(w.startswith(t) for w in s_words))
+            )
+            if hits > 0:
+                density = hits / max(5, len(s_words))
+                scored.append((hits + density, idx, sent))
+        if not scored:
+            return fallback.strip()
+        # Keep top relevant sentences in their original order
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_chosen = sorted(scored[:3], key=lambda x: x[1])
+        return " ".join(x[2] for x in top_chosen).strip()
+
+    return " ".join(candidates).strip()
 
 
-def rank_metadata_fallback(query: str, blocked_videos: list[dict]) -> list[dict]:
+def rank_metadata_fallback(
+    query: str,
+    blocked_videos: list[dict],
+    db_path: str = DB_PATH,
+) -> list[dict]:
     """Rank transiently blocked videos using Title + Description + Channel."""
     fts_query = build_fts5_or_query(query)
     q_tokens = query_tokens(query)
@@ -80,6 +150,18 @@ def rank_metadata_fallback(query: str, blocked_videos: list[dict]) -> list[dict]
                     v["description"] = yt_meta[v["id"]]["description"]
         except Exception:
             pass
+
+    # Discover channel-wide repeating description templates across videos (stored in SQLite)
+    observations: list[tuple[str, str, str]] = []
+    for v in blocked_videos:
+        ch = v.get("channel") or ""
+        if not ch or not v.get("description"):
+            continue
+        for sent in _extract_prose_sentences(v["description"]):
+            norm = _normalize_sentence(sent)
+            if norm:
+                observations.append((ch, norm, v["id"]))
+    boilerplate_templates = record_and_find_channel_templates(observations, db_path=db_path)
 
     with closing(sqlite3.connect(":memory:")) as conn:
         conn.row_factory = sqlite3.Row
@@ -129,7 +211,13 @@ def rank_metadata_fallback(query: str, blocked_videos: list[dict]) -> list[dict]
 
         best_ch = find_best_chapter(desc, q_tokens)
         start_sec = float(best_ch[0]) if best_ch else 0.0
-        clean_desc = clean_description_excerpt(desc, fallback=title)
+        clean_desc = clean_description_excerpt(
+            desc,
+            fallback=(f"Chapter: {best_ch[1]}" if best_ch else title),
+            q_tokens=q_tokens,
+            channel=chan,
+            boilerplate_templates=boilerplate_templates,
+        )
         snip = f"Chapter: {best_ch[1]}" if best_ch else clean_desc
 
         raw_hits.append(
