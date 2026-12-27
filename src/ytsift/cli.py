@@ -8,11 +8,14 @@ Stream & exit-code contract (macOS / Linux):
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
+import os
 import sys
 
 from . import __version__
-from .engine import DB_PATH, search_and_rank
+from .engine import DB_PATH, list_pending_queries, resume_all_pending, search_and_rank
+from .fetch import DEFAULT_FETCH_GAP_MAX, DEFAULT_FETCH_GAP_MIN
 
 
 def _fmt_duration(seconds: int | float | None) -> str:
@@ -28,9 +31,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="ytsift",
         description="Search YouTube, rank full transcripts with BM25 + traction, and return timestamped excerpts for humans & AI agents.",
     )
-    p.add_argument("query", nargs="+", help="Study topic or search query")
+    p.add_argument("query", nargs="*", help="Study topic or search query (optional with --resume/--resume-all/--list-pending)")
     p.add_argument("-n", "--top-k", type=int, default=5, help="Number of ranked results to return (default: 5)")
     p.add_argument("-m", "--max-results", type=int, default=12, help="Candidate videos to inspect (default: 12)")
+    p.add_argument("--fetch-all", action="store_true", help="Fetch captions for all eligible candidates instead of capping at top-k + 2")
+    p.add_argument("--resume", action="store_true", help="Resume one saved pending query after cooldown without re-searching YouTube")
+    p.add_argument("--list-pending", action="store_true", help="List every saved query that still has pending candidates")
+    p.add_argument("--resume-all", action="store_true", help="Resume every saved pending query sequentially, stopping if cooldown trips")
     p.add_argument("--json", action="store_true", help="Output structured JSON to stdout (for AI agents / jq)")
     p.add_argument("-q", "--quiet", action="store_true", help="Silence stderr progress logs")
     p.add_argument(
@@ -46,7 +53,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Max characters per transcript excerpt (0 = unlimited, default: 1800)",
     )
     p.add_argument("--timeout", type=float, default=6.0, help="Per-video transcript fetch timeout in seconds (default: 6.0)")
-    p.add_argument("--concurrency", type=int, default=2, help="Max concurrent transcript fetches (default: 2)")
+    p.add_argument("--concurrency", type=int, default=1, help="Live transcript fetch concurrency (enforced to 1 for rate-limit safety)")
+    p.add_argument(
+        "--fetch-gap-min",
+        type=float,
+        default=DEFAULT_FETCH_GAP_MIN,
+        metavar="SEC",
+        help="Minimum uncapped gap in seconds between live caption fetches (default: 5.0)",
+    )
+    p.add_argument(
+        "--fetch-gap-max",
+        type=float,
+        default=DEFAULT_FETCH_GAP_MAX,
+        metavar="SEC",
+        help="Maximum uncapped gap in seconds between live caption fetches (default: 10.0)",
+    )
     p.add_argument("--min-views", type=int, default=0, metavar="N", help="Filter out videos with fewer than N views (e.g. --min-views 1000)")
     p.add_argument(
         "--early-exit",
@@ -60,6 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rerank", action="store_true", help="Apply local Apple Silicon Cross-Encoder reranker on top hits (Pipeline D)")
     p.add_argument("--global-cache", action="store_true", help="Search entire local SQLite cache instead of only current search candidates")
     p.add_argument("--all-langs", action="store_true", help="Include non-English transcripts in FTS5 search")
+    p.add_argument("--log-path", default=None, metavar="PATH", help="Override structured JSONL event log path (default: ~/.cache/ytsift/events.jsonl)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__} (db: {DB_PATH})")
     return p
 
@@ -67,9 +89,18 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_human(payload: dict) -> None:
     results = payload.get("results") or []
     t = payload["timings_sec"]
+    pending_cnt = payload.get("pending_count", 0)
+    if payload.get("provisional"):
+        status_tag = (
+            f" [PROVISIONAL: {pending_cnt} pending — run `ytsift --resume` after cooldown]"
+            if pending_cnt > 0
+            else " [PROVISIONAL: incomplete due to active cooldown/fallback]"
+        )
+    else:
+        status_tag = ""
     print(
         f"ytsift: {len(results)} result(s) for {payload['query']!r} "
-        f"[source={payload['search_source']}, total={t['total']:.2f}s, rank={t['rank']*1000:.1f}ms]"
+        f"[source={payload['search_source']}, total={t['total']:.2f}s, rank={t['rank']*1000:.1f}ms]{status_tag}"
     )
     print("-" * 80)
     for idx, r in enumerate(results, 1):
@@ -90,22 +121,106 @@ def _print_human(payload: dict) -> None:
             print()
 
 
+def _print_pending_queries(pending: list[dict]) -> None:
+    if not pending:
+        print("ytsift: 0 pending queries.")
+        return
+    print(f"ytsift: {len(pending)} pending query(s):")
+    print("-" * 80)
+    for idx, item in enumerate(pending, 1):
+        ts = datetime.fromtimestamp(item["updated_at"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        lang_tag = item["lang"] if item["lang"] else "all"
+        print(
+            f"{idx}. {item['query']!r} — {item['pending_count']} pending / {item['done_count']} done "
+            f"(lang={lang_tag}, updated={ts})"
+        )
+
+
+def _print_resume_all_human(summary: dict) -> None:
+    runs = summary.get("runs") or []
+    rem = summary.get("remaining_pending_queries") or []
+    if not runs:
+        if summary.get("stopped_by_cooldown"):
+            print(f"ytsift: cooldown active — {len(rem)} pending query(s) remain.")
+        else:
+            print("ytsift: no pending queries to resume.")
+        return
+    for idx, run in enumerate(runs):
+        if idx > 0:
+            print("\n" + "=" * 80 + "\n")
+        _print_human(run)
+    print("\n" + "=" * 80)
+    print(
+        f"ytsift --resume-all: {summary['queries_completed']}/{summary['queries_attempted']} completed, "
+        f"{len(rem)} pending query(s) remaining [{summary['ranking_status'].upper()}]"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     query = " ".join(args.query).strip()
-    if not query:
-        parser.error("query must not be empty")
+
+    eff_db = os.environ.get("YTSIFT_DB_PATH") or DB_PATH
+
+    if args.list_pending:
+        pending = list_pending_queries(db_path=eff_db)
+        if args.json:
+            print(json.dumps({"pending_queries": pending}, indent=2, ensure_ascii=False))
+        else:
+            _print_pending_queries(pending)
+        return 0
+
+    if not query and not (args.resume or args.resume_all):
+        parser.error("query is required unless --resume, --resume-all, or --list-pending is specified")
 
     window_sec = None if args.window_sec <= 0 else args.window_sec
+
+    if args.resume_all:
+        try:
+            summary = resume_all_pending(
+                top_k=max(1, args.top_k),
+                fetch_timeout=max(1.0, args.timeout),
+                fetch_gap_min=max(0.0, args.fetch_gap_min),
+                fetch_gap_max=max(max(0.0, args.fetch_gap_min), args.fetch_gap_max),
+                window_sec=window_sec,
+                max_excerpt_chars=max(0, args.max_chars),
+                scope_to_search=not args.global_cache,
+                min_views=max(0, args.min_views),
+                use_rrf=args.rrf,
+                moments_per_video=max(1, args.moments),
+                use_rerank=args.rerank,
+                db_path=eff_db,
+                quiet=args.quiet,
+                log_path=args.log_path,
+            )
+        except KeyboardInterrupt:
+            print(
+                "Interrupted. Finished fetches and remaining pending queries stay saved — run `ytsift --resume-all` later.",
+                file=sys.stderr,
+            )
+            return 130
+        except Exception as exc:
+            print(f"ytsift error: {exc}", file=sys.stderr)
+            return 1
+
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+        else:
+            _print_resume_all_human(summary)
+        return 0 if any(r.get("results") for r in (summary.get("runs") or [])) else 1
 
     try:
         payload = search_and_rank(
             query=query,
             max_results=max(1, args.max_results),
             top_k=max(1, args.top_k),
-            max_concurrency=max(1, args.concurrency),
+            max_concurrency=1,
             fetch_timeout=max(1.0, args.timeout),
+            fetch_gap_min=max(0.0, args.fetch_gap_min),
+            fetch_gap_max=max(max(0.0, args.fetch_gap_min), args.fetch_gap_max),
+            fetch_all=args.fetch_all,
+            resume=args.resume,
             early_exit_hits=args.early_exit,
             window_sec=window_sec,
             max_excerpt_chars=max(0, args.max_chars),
@@ -115,10 +230,15 @@ def main(argv: list[str] | None = None) -> int:
             use_rrf=args.rrf,
             moments_per_video=max(1, args.moments),
             use_rerank=args.rerank,
+            db_path=eff_db,
             quiet=args.quiet,
+            log_path=args.log_path,
         )
     except KeyboardInterrupt:
-        print("Interrupted.", file=sys.stderr)
+        print(
+            "Interrupted. Finished fetches and pending candidates stay saved — run `ytsift --resume` to continue.",
+            file=sys.stderr,
+        )
         return 130
     except Exception as exc:
         print(f"ytsift error: {exc}", file=sys.stderr)

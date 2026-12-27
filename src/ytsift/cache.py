@@ -12,17 +12,21 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import time
 
 DB_PATH = os.environ.get(
     "YTSIFT_DB_PATH",
     str(Path.home() / ".cache" / "ytsift" / "transcripts.db"),
 )
+DEFAULT_NON_EN_SKIP_TTL_SEC = float(os.environ.get("YTSIFT_NON_EN_TTL_SEC", str(30 * 86400)))
 
 
 def init_db(db_path: str = DB_PATH) -> None:
     """Create tables (and safely migrate older schemas missing `lang`)."""
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS transcripts (
@@ -68,6 +72,191 @@ def init_db(db_path: str = DB_PATH) -> None:
             )
             """
         )
+        # Tracks candidate videos for incomplete / throttled queries so `--resume` can
+        # finish fetching pending candidates after cooldown without re-searching YouTube.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_fetches (
+                query TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                metadata_json TEXT NOT NULL,
+                lang TEXT,
+                min_views INTEGER NOT NULL DEFAULT 0,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (query, video_id)
+            )
+            """
+        )
+        # Caches non-English / auto-dubbed track detections with an explicit TTL so repeat
+        # English searches don't re-hit YouTube, while `--all-langs` bypasses this table.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS non_english_skips (
+                video_id TEXT PRIMARY KEY,
+                detected_lang TEXT NOT NULL,
+                checked_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """
+        )
+
+
+def save_non_english_skip(
+    video_id: str,
+    detected_lang: str,
+    ttl_sec: float = DEFAULT_NON_EN_SKIP_TTL_SEC,
+    db_path: str = DB_PATH,
+    now: float | None = None,
+) -> None:
+    """Record a non-English/auto-dub skip with an expiry without touching `transcripts`."""
+    cur = time.time() if now is None else now
+    expires_at = cur + max(1.0, float(ttl_sec))
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO non_english_skips (video_id, detected_lang, checked_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (video_id, detected_lang or "unknown", cur, expires_at),
+        )
+
+
+def get_cached_non_english_skip(
+    video_id: str,
+    db_path: str = DB_PATH,
+    now: float | None = None,
+) -> str | None:
+    """Return `detected_lang` if an unexpired non-English skip exists; prune if expired."""
+    cur = time.time() if now is None else now
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        row = conn.execute(
+            "SELECT detected_lang, expires_at FROM non_english_skips WHERE video_id = ?",
+            (video_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        detected_lang, expires_at = row[0], float(row[1])
+        if cur >= expires_at:
+            conn.execute("DELETE FROM non_english_skips WHERE video_id = ?", (video_id,))
+            return None
+        return str(detected_lang)
+
+
+def save_query_candidates_state(
+    query: str,
+    done_videos: list[dict],
+    pending_videos: list[dict],
+    lang: str | None = "en",
+    min_views: int = 0,
+    db_path: str = DB_PATH,
+) -> None:
+    """Persist done & pending candidates for `query`; clears the query if nothing is pending."""
+    now = time.time()
+    meta_keys = ("id", "title", "description", "channel", "duration", "views", "upload_date")
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        if not pending_videos:
+            conn.execute("DELETE FROM pending_fetches WHERE query = ?", (query,))
+            return
+        rows = []
+        for status, group in (("done", done_videos), ("pending", pending_videos)):
+            for v in group:
+                vid = v.get("id")
+                if not vid:
+                    continue
+                slim = {k: v.get(k) for k in meta_keys}
+                rows.append((query, vid, status, json.dumps(slim), lang, int(min_views), now))
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO pending_fetches
+                (query, video_id, status, metadata_json, lang, min_views, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+
+
+def load_query_candidates_state(
+    query: str | None = None,
+    db_path: str = DB_PATH,
+) -> tuple[str | None, list[dict], list[dict], str | None, int]:
+    """Load `(query, done_videos, pending_videos, lang, min_views)` for `--resume`.
+
+    If `query` is None or empty, picks the most recently updated query with pending rows.
+    """
+    with closing(sqlite3.connect(db_path)) as conn:
+        target_q = (query or "").strip()
+        if not target_q:
+            row = conn.execute(
+                """
+                SELECT query FROM pending_fetches
+                WHERE status = 'pending'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not row:
+                return None, [], [], "en", 0
+            target_q = row[0]
+
+        rows = conn.execute(
+            """
+            SELECT status, metadata_json, lang, min_views
+            FROM pending_fetches
+            WHERE query = ?
+            ORDER BY updated_at ASC
+            """,
+            (target_q,),
+        ).fetchall()
+
+    if not rows:
+        return None, [], [], "en", 0
+
+    done_vids: list[dict] = []
+    pending_vids: list[dict] = []
+    saved_lang = rows[0][2]
+    saved_min_views = int(rows[0][3] or 0)
+    for status, mjson, _, _ in rows:
+        meta = json.loads(mjson)
+        if status == "pending":
+            pending_vids.append(meta)
+        else:
+            done_vids.append(meta)
+    return target_q, done_vids, pending_vids, saved_lang, saved_min_views
+
+
+def list_pending_queries(db_path: str = DB_PATH) -> list[dict]:
+    """Return every saved query that still has >=1 pending candidate, oldest-updated first."""
+    init_db(db_path)
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                query,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status != 'pending' THEN 1 ELSE 0 END) AS done_count,
+                COUNT(*) AS total_count,
+                MAX(lang) AS lang,
+                MAX(min_views) AS min_views,
+                MAX(updated_at) AS updated_at
+            FROM pending_fetches
+            GROUP BY query
+            HAVING SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) > 0
+            ORDER BY MAX(updated_at) ASC
+            """
+        ).fetchall()
+    return [
+        {
+            "query": str(r[0]),
+            "pending_count": int(r[1]),
+            "done_count": int(r[2]),
+            "total_count": int(r[3]),
+            "lang": r[4],
+            "min_views": int(r[5] or 0),
+            "updated_at": float(r[6]),
+        }
+        for r in rows
+    ]
 
 
 def record_and_find_channel_templates(
@@ -149,6 +338,8 @@ def save_cached_transcript(
         json.dumps(transcript),
     )
     with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             """
             INSERT OR REPLACE INTO transcripts (video_id, title, views, timestamp, lang, transcript_json)
@@ -161,6 +352,8 @@ def save_cached_transcript(
 def update_video_metadata(video: dict, db_path: str = DB_PATH) -> None:
     """Keep title/views fresh on cache hits since views drive the traction score."""
     with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             "UPDATE transcripts SET title = ?, views = ?, timestamp = COALESCE(?, timestamp) "
             "WHERE video_id = ?",
@@ -211,6 +404,8 @@ def index_transcript_chunks(
         return
 
     with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("DELETE FROM transcript_chunks WHERE video_id = ?", (video_id,))
         conn.executemany(
             """

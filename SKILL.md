@@ -5,7 +5,7 @@ description: Search YouTube and rank full video transcripts locally using SQLite
 
 # ytsift — Agent Guide for Searching YouTube & Reading Transcripts
 
-`ytsift` is a `$PATH` CLI tool that searches YouTube (via local Invidious or `yt-dlp`), fetches full video captions concurrently, indexes overlapping chunks in a local SQLite FTS5 cache (`~/.cache/ytsift/transcripts.db`), and returns ranked, timestamped `&t=<sec>s` links plus token-budgeted transcript excerpts.
+`ytsift` is a `$PATH` CLI tool that searches YouTube (via local Invidious or `yt-dlp`), fetches full video captions strictly one at a time with an uncapped cross-process pacing gap (`5–10s` by default), indexes overlapping chunks in a local SQLite FTS5 cache (`~/.cache/ytsift/transcripts.db`), and returns ranked, timestamped `&t=<sec>s` links plus token-budgeted transcript excerpts.
 
 ---
 
@@ -52,7 +52,8 @@ Standard YouTube search operators work upstream during candidate retrieval:
 - Add `lecture`, `MIT`, or `course` for deep academic explanations.
 - Add `tutorial` or `walkthrough` for hands-on coding.
 - Add `vs` for comparisons (`RISC vs CISC`, `Harvard vs Von Neumann`).
-- Keep `-m` (`--max-results`) at `6–10` when running multi-query study plans (5+ queries in one session). `ytsift` pre-filters non-English titles and `< --min-views` videos *before* touching YouTube's caption endpoint, paces live fetches across processes, and uses an adaptive cooldown (`30s → 60s → 120s`) if `IpBlocked` trips.
+- Keep `-m` (`--max-results`) at `6–10` when running multi-query study plans (5+ queries in one session). `ytsift` pre-filters non-English titles, expiring cached non-English skips (`non_english_skips`), and `< --min-views` videos *before* touching YouTube's caption endpoint, enforces strictly 1 live fetch at a time across processes with an uncapped `5–10s` gap (`--fetch-gap-min` / `--fetch-gap-max`), stops all live fetching on the **first** `IpBlocked`/`RequestBlocked` with an escalating cooldown (`15m → 30m → 60m`), and skips fallback `yt-dlp` searches during blocks or cooldowns.
+- Use `--fetch-all` when you want every eligible candidate fetched (up to `-m`, default `12`, instead of the default `max(top_k + 2, 5)` = `7` live-fetch budget), inspect queues with `ytsift --list-pending --json -q`, and finish them after cooldown with `ytsift --resume` or `ytsift --resume-all`.
 - For mainstream topics (JS, Python, OS, DSA), pass `--min-views 1000` (or `5000`) to guarantee zero 1–30 view reuploads slip into the top 3.
 
 ---
@@ -69,7 +70,8 @@ If that excerpt cuts off mid-explanation or doesn't answer the user's question, 
 | **Entire transcript of the top video(s)** | `ytsift "<query>" -n 1 --window-sec 0 --max-chars 0 --json -q` | `--window-sec 0` and `--max-chars 0` disable trimming completely. Use only for `-n 1` or `-n 2` to avoid blowing up context. |
 | **Multiple distinct sections inside a long lecture** | `ytsift "<query>" -n 6 --moments 2 --json -q` | Returns up to 2 non-overlapping moments (`>= 90s` apart) per video—great for 45–90 min talks/lectures. |
 | **Query videos already fetched in this session** | `ytsift "<follow-up>" -n 5 --global-cache --json -q` | Searches the **entire** local SQLite cache across past queries (sub-50ms ranking, finds cross-topic gems). |
-| **Non-English tutorials / lectures** | `ytsift "<query>" -n 5 --all-langs --json -q` | Default mode filters to `en%` captions. Use `--all-langs` when the user wants Hindi/other-language explanations. |
+| **Fetch every eligible candidate & resume after blocks** | `ytsift "<query>" --fetch-all --json -q`, `ytsift --list-pending --json -q`, `ytsift --resume-all --json -q` | Queues all eligible candidates up to `-m`, saves pending ones on block or Ctrl+C, lists every pending query, and resumes them all sequentially without re-searching YouTube. |
+| **Non-English tutorials / lectures** | `ytsift "<query>" -n 5 --all-langs --json -q` | Default mode filters to native `en` captions and caches non-English skips with expiry. `--all-langs` bypasses `non_english_skips` completely. |
 | **Higher top-1 semantic precision** *(optional)* | `ytsift "<query>" -n 5 --rerank --json -q` | Runs the local Cross-Encoder (`ms-marco-MiniLM-L6-v2`) if PyTorch/`sentence-transformers` is installed. Slower cold start (10–20s). |
 | **Faster cold runs on large pools** | `ytsift "<query>" -m 20 --early-exit 5 --json -q` | Cancels slow remaining caption fetches once 5 confident hits arrive. |
 
@@ -93,9 +95,10 @@ print(json.dumps(json.loads(row[0]), indent=2) if row else "NOT_CACHED")
 
 Before recommending videos or summarizing an excerpt to the user, check four signals in the JSON:
 
-1. **`match_source`:**
-   - `"transcript"` → Verified spoken-caption match with a grounded `&t=<start_sec>s` link.
-   - `"metadata_fallback"` → YouTube temporarily throttled live caption fetching (`IpBlocked` / network timeout / campus Wi-Fi). Ranked by Title + Description + Channel BM25 (`start_sec = 0`). **Tell the user transparently** when a pick came from metadata fallback rather than a verified transcript.
+1. **`ranking_status` / `provisional` and `match_source`:**
+   - `"ranking_status": "provisional"` (`"provisional": true`, `"pending_count" > 0`) → Some eligible candidates are still pending (e.g., due to budget, cooldown, or circuit breaker). Tell the user the ranking is provisional and offer to run `ytsift --resume` after the cooldown.
+   - `"match_source": "transcript"` → Verified spoken-caption match with a grounded `&t=<start_sec>s` link.
+   - `"match_source": "metadata_fallback"` → YouTube temporarily throttled live caption fetching (`IpBlocked` / network timeout / campus Wi-Fi). Ranked by Title + Description + Channel BM25 (with YouTube chapter timestamps when available). **Tell the user transparently** when a pick came from metadata fallback rather than a verified transcript.
 2. **Stale / breaking-API check:**
    - Inspect `upload_timestamp` and the actual `excerpt` text for fast-moving libraries. A video with a great title can still teach a deprecated API (e.g., `get_transcript()` vs `YouTubeTranscriptApi().fetch()`). Prefer newer videos or warn the user if the transcript mentions legacy syntax.
 3. **Low-view slop check:**
@@ -115,14 +118,21 @@ Before recommending videos or summarizing an excerpt to the user, check four sig
 | `--window-sec` | `180` | Excerpt window in seconds around winning timestamp (`0` = full) |
 | `--max-chars` | `1800` | Max characters per `excerpt` (`0` = unlimited) |
 | `--timeout` | `6.0` | Per-video transcript fetch timeout in seconds |
-| `--concurrency` | `2` | Max concurrent caption fetches (lower = gentler on YouTube IP limits) |
+| `--concurrency` | `1` | Live caption fetch concurrency (enforced to `1` across processes for rate-limit safety) |
+| `--fetch-gap-min` | `5.0` | Minimum uncapped gap (seconds) between consecutive live caption fetches (`YTSIFT_FETCH_GAP_MIN`) |
+| `--fetch-gap-max` | `10.0` | Maximum uncapped gap (seconds) between consecutive live caption fetches (`YTSIFT_FETCH_GAP_MAX`) |
+| `--fetch-all` | `False` | Queue all eligible uncached candidates up to `-m` (default `12`) instead of capping at `max(top_k + 2, 5)` (default `7`) |
+| `--resume` | `False` | Resume one saved pending query from SQLite without re-searching YouTube |
+| `--list-pending` | `False` | List every saved query with pending candidates (`--json` supported) |
+| `--resume-all` | `False` | Resume every saved pending query sequentially, stopping immediately if cooldown trips |
 | `--min-views` | `0` | Hard filter dropping videos below `N` views (e.g. `--min-views 1000`) |
 | `--early-exit` | `None` | Cancel remaining slow fetches once `HITS` confident matches arrive |
 | `--moments` | `1` | Max distinct timestamped moments (`>= 90s` apart) per video |
 | `--rrf` | `False` | Use Reciprocal Rank Fusion ($k=60$) instead of reference-scale blend |
 | `--rerank` | `False` | Apply optional local Cross-Encoder reranker on top candidates |
 | `--global-cache` | `False` | Search entire local SQLite cache across past queries |
-| `--all-langs` | `False` | Include non-English caption tracks in FTS5 search |
+| `--all-langs` | `False` | Include non-English caption tracks and bypass `non_english_skips` cache |
+| `--log-path` | `~/.cache/ytsift/events.jsonl` | Structured JSONL event log recording `time`, `video_id`, `step`, `status`, and `error` (`YTSIFT_LOG_PATH`) |
 
 ### JSON Output Schema
 
@@ -133,6 +143,9 @@ Before recommending videos or summarizing an excerpt to the user, check four sig
   "candidates_searched": 12,
   "transient_blocked_count": 0,
   "cancelled_early_count": 0,
+  "pending_count": 0,
+  "provisional": false,
+  "ranking_status": "complete",
   "timings_sec": { "search": 0.52, "fetch": 1.15, "rank": 0.012, "total": 1.69 },
   "results": [
     {

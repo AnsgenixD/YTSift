@@ -12,9 +12,9 @@ Instead of trusting YouTube's engagement-optimized title rankings (which frequen
 | :--- | :--- |
 | **Keyword-stuffed `<5k`-view AI slop** | Smooth view-confidence prior (`views / (views + 2500)`) gates recency bonuses so brand-new 20-view uploads don't outrank proven explanations. |
 | **Great videos buried by unpolished titles** *(e.g. `8086 \| Push Pop \| Bharat Acharya`)* | Scores what the speaker actually teaches inside the transcript rather than relying on SEO titles. |
-| **Non-English audio behind English titles** | Tags each caption track's language (`en`, `hi`, `bn`, …) and filters FTS5 queries by language prefix (`en%` by default). |
+| **Non-English audio behind English titles** | Structurally distinguishes native English ASR from YouTube AI auto-dubs (`en-US` + `hi`), verifies English function-word ratios, and caches non-English skips with an expiry (bypassed by `--all-langs`). |
 | **60-minute talks blow up LLM context** | Indexes 100% of the video in SQLite FTS5 (so explanations at minute 25 are still found), then slices only a **~180s window** around the winning `&t=<sec>s` timestamp for the payload. |
-| **YouTube rate limits (`IpBlocked` / slow stalls)** | Concurrent `asyncio` fetcher cuts off stragglers via per-video timeouts, caches transcripts + permanent caption misses locally, and automatically falls back to Title+Description BM25 if caption endpoints are temporarily throttled. |
+| **YouTube rate limits (`IpBlocked` / slow stalls)** | Enforces 1 live fetch at a time across processes with an uncapped `5–10s` gap, stops all live fetching on the first block (`15m → 30m → 60m` cooldown), suppresses fallback `yt-dlp` during blocks/cooldowns, supports `--fetch-all`, `--list-pending`, `--resume`, and `--resume-all` with `provisional` labels, preserves finished fetches on interrupt, and logs every step/hop to `~/.cache/ytsift/events.jsonl`. |
 
 ---
 
@@ -82,8 +82,14 @@ ytsift "8086 microprocessor architecture BIU EU segmentation" -n 3 --json -q
 | :--- | :---: | :--- |
 | `-n`, `--top-k` | `5` | Number of ranked videos/moments to return |
 | `-m`, `--max-results` | `12` | Candidate search results to inspect |
+| `--fetch-all` | `False` | Fetch captions for all eligible candidates up to `-m` (default `12`) instead of capping live fetches at `max(top_k + 2, 5)` (`7`) |
+| `--resume` | `False` | Resume one saved pending query from SQLite after cooldown without re-searching YouTube |
+| `--list-pending` | `False` | List every saved query that still has pending candidates (`--json` supported) |
+| `--resume-all` | `False` | Resume every saved pending query sequentially, stopping immediately if cooldown trips |
+| `--fetch-gap-min` | `5.0` | Minimum uncapped gap (seconds) between consecutive live caption fetches |
+| `--fetch-gap-max` | `10.0` | Maximum uncapped gap (seconds) between consecutive live caption fetches |
 | `--json` | `False` | Emit structured JSON to `stdout` for AI agents / shell pipes |
-| `-q`, `--quiet` | `False` | Silence `stderr` progress and timing logs |
+| `-q`, `--quiet` | `False` | Silence `stderr` progress and timing logs (JSONL event log still records) |
 | `--window-sec` | `180` | Transcript excerpt window (seconds) centered on best hit (`0` = full transcript) |
 | `--max-chars` | `1800` | Max characters per returned excerpt (`0` = uncapped) |
 | `--moments` | `1` | Max distinct timestamped moments (`>=90s` apart) per video (`2` for long lectures/talks) |
@@ -92,12 +98,16 @@ ytsift "8086 microprocessor architecture BIU EU segmentation" -n 3 --json -q
 | `--rrf` | `False` | Merge BM25 and metadata rankings via Reciprocal Rank Fusion ($k=60$) |
 | `--rerank` | `False` | Run Stage-2 Cross-Encoder (`ms-marco-MiniLM-L6-v2`) over top candidates |
 | `--global-cache` | `False` | Search across all previously cached videos in SQLite, not just current search hits |
-| `--all-langs` | `False` | Include non-English transcripts in FTS5 matching |
+| `--all-langs` | `False` | Include non-English transcripts in FTS5 matching and bypass `non_english_skips` |
+| `--log-path` | `~/.cache/ytsift/events.jsonl` | Override structured JSONL event log path (`time`, `video_id`, `step`, `status`, `error`) |
 
 ### Environment Variables
 
 - `YTSIFT_INVIDIOUS_URL` — Local/custom Invidious base URL (default: `http://127.0.0.1:3000`).
 - `YTSIFT_DB_PATH` — Override SQLite cache location (default: `~/.cache/ytsift/transcripts.db`).
+- `YTSIFT_FETCH_GAP_MIN` / `YTSIFT_FETCH_GAP_MAX` — Override default uncapped `5.0`–`10.0`s gap between live caption fetches.
+- `YTSIFT_NON_EN_TTL_SEC` — Override `non_english_skips` cache TTL in seconds (default: 30 days).
+- `YTSIFT_LOG_PATH` — Override structured JSONL event log location (default: `~/.cache/ytsift/events.jsonl`).
 - `YTSIFT_ML_PYTHON` — Python interpreter with `torch` + `sentence-transformers` for optional `--rerank` / neural benchmarks.
 
 ---

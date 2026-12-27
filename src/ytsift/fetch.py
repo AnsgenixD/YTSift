@@ -39,13 +39,17 @@ import yt_dlp
 
 from .cache import (
     DB_PATH,
+    DEFAULT_NON_EN_SKIP_TTL_SEC,
+    get_cached_non_english_skip,
     get_cached_transcript,
     has_indexed_chunks,
     index_transcript_chunks,
     init_db,
     save_cached_transcript,
+    save_non_english_skip,
     update_video_metadata,
 )
+from .events import log_event
 
 try:
     import fcntl
@@ -55,10 +59,18 @@ except ImportError:  # Windows fallback
 INVIDIOUS_BASE = os.environ.get("YTSIFT_INVIDIOUS_URL", "http://127.0.0.1:3000")
 _STATE_DIR = Path.home() / ".cache" / "ytsift"
 _PACING_FILE = _STATE_DIR / ".last_fetch_ts"
+_LIVE_LOCK_FILE = _STATE_DIR / ".live_fetch.lock"
 _COOLDOWN_FILE = _STATE_DIR / ".block_until"
-_MIN_LIVE_SPACING_SEC = 0.60
-_COOLDOWN_STEPS_SEC = (30.0, 60.0, 120.0)
+DEFAULT_FETCH_GAP_MIN = float(os.environ.get("YTSIFT_FETCH_GAP_MIN", "5.0"))
+DEFAULT_FETCH_GAP_MAX = float(os.environ.get("YTSIFT_FETCH_GAP_MAX", "10.0"))
+# First block -> 15 min, repeat -> 30 min, further repeats -> 60 min cap
+_COOLDOWN_STEPS_SEC = (900.0, 1800.0, 3600.0)
+_COOLDOWN_DECAY_SEC = 3600.0
 _THREAD_LOCAL = threading.local()
+
+
+class _FetchAbortedError(Exception):
+    """Raised inside `_TimeoutSession` when an in-flight fetch is aborted/cancelled."""
 
 PERMANENT_TRANSCRIPT_ERRORS = (
     TranscriptsDisabled,
@@ -81,91 +93,307 @@ def log(msg: str, quiet: bool = False) -> None:
 
 # --- Cross-process pacing & cooldown helpers (zero user setup) ---
 
-def _pace_live_fetch() -> float:
-    """Reserve the next polite fetch slot across all running `ytsift` processes."""
-    _STATE_DIR.mkdir(parents=True, exist_ok=True)
-    now = time.time()
-    wait_sec = 0.0
+def _acquire_cross_process_live_lock(lock_file: Path = _LIVE_LOCK_FILE):
+    """Acquire an exclusive cross-process file lock synchronously."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_file, "a+", encoding="utf-8")
+    if fcntl is not None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    return fh
+
+
+async def _acquire_cross_process_live_lock_async(
+    lock_file: Path = _LIVE_LOCK_FILE,
+    poll_sec: float = 0.05,
+):
+    """Acquire an exclusive cross-process file lock without blocking threads or leaking FDs on cancel."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    while True:
+        fh = open(lock_file, "a+", encoding="utf-8")
+        if fcntl is None:
+            return fh
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            fh.close()
+            await asyncio.sleep(poll_sec)
+        except BaseException:
+            fh.close()
+            raise
+
+
+def _release_cross_process_live_lock(fh) -> None:
+    if fh is None:
+        return
     try:
-        with open(_PACING_FILE, "a+", encoding="utf-8") as f:
-            if fcntl is not None:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            f.seek(0)
-            raw = f.read().strip()
-            last_ts = float(raw) if raw else 0.0
-            next_slot = max(now, last_ts + _MIN_LIVE_SPACING_SEC + random.uniform(0.15, 0.35))
-            wait_sec = max(0.0, next_slot - now)
-            f.seek(0)
-            f.truncate()
-            f.write(f"{next_slot:.4f}")
-            f.flush()
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
     except OSError:
-        return random.uniform(0.15, 0.35)
-    return min(wait_sec, 3.0)
-
-
-def _read_cooldown_state() -> tuple[float, int]:
+        pass
     try:
-        raw = _COOLDOWN_FILE.read_text(encoding="utf-8").strip()
+        fh.close()
+    except OSError:
+        pass
+
+
+def compute_uncapped_fetch_wait(
+    gap_min: float = DEFAULT_FETCH_GAP_MIN,
+    gap_max: float = DEFAULT_FETCH_GAP_MAX,
+    pacing_file: Path = _PACING_FILE,
+    now: float | None = None,
+) -> float:
+    """Compute the exact remaining wait until the next live fetch slot — NO cap can shorten it."""
+    lo = max(0.0, float(gap_min))
+    hi = max(lo, float(gap_max))
+    cur = time.time() if now is None else now
+    try:
+        raw = pacing_file.read_text(encoding="utf-8").strip()
+        last_ts = float(raw) if raw else 0.0
+    except (OSError, ValueError):
+        return 0.0
+    if last_ts <= 0.0:
+        return 0.0
+    chosen_gap = random.uniform(lo, hi) if hi > lo else lo
+    return max(0.0, (last_ts + chosen_gap) - cur)
+
+
+def record_live_fetch_timestamp(
+    pacing_file: Path = _PACING_FILE,
+    now: float | None = None,
+) -> None:
+    """Persist the completion timestamp of the last live YouTube fetch atomically."""
+    cur = time.time() if now is None else now
+    try:
+        pacing_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pacing_file.with_name(f"{pacing_file.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"{cur:.4f}", encoding="utf-8")
+        os.replace(tmp, pacing_file)
+    except OSError:
+        pass
+
+
+def _pace_live_fetch(
+    gap_min: float = DEFAULT_FETCH_GAP_MIN,
+    gap_max: float = DEFAULT_FETCH_GAP_MAX,
+    pacing_file: Path = _PACING_FILE,
+    now: float | None = None,
+) -> float:
+    """Reserve the next uncapped live-fetch slot across processes (no cap can shorten wait)."""
+    return compute_uncapped_fetch_wait(gap_min=gap_min, gap_max=gap_max, pacing_file=pacing_file, now=now)
+
+
+def _read_cooldown_state(cooldown_file: Path = _COOLDOWN_FILE) -> tuple[float, int, float]:
+    """Return `(until_ts, level, set_at)` from the shared cooldown file."""
+    try:
+        raw = cooldown_file.read_text(encoding="utf-8").strip()
         if raw.startswith("{"):
             data = json.loads(raw)
-            return float(data.get("until", 0.0)), int(data.get("level", 0))
-        return float(raw), 1
+            return (
+                float(data.get("until", 0.0)),
+                int(data.get("level", 0)),
+                float(data.get("set_at", 0.0)),
+            )
+        until = float(raw)
+        return until, 1, 0.0
     except (OSError, ValueError, TypeError):
-        return 0.0, 0
+        return 0.0, 0, 0.0
 
 
-def is_in_cooldown() -> bool:
+def _cooldown_lock_path(cooldown_file: Path) -> Path:
+    return cooldown_file.with_suffix(cooldown_file.suffix + ".lock")
+
+
+def is_in_cooldown(cooldown_file: Path = _COOLDOWN_FILE, now: float | None = None) -> bool:
     """Return True if a recent `IpBlocked` set a shared adaptive cooldown window."""
-    until_ts, _ = _read_cooldown_state()
-    return time.time() < until_ts
+    until_ts, _, _ = _read_cooldown_state(cooldown_file)
+    cur = time.time() if now is None else now
+    return cur < until_ts
 
 
-def set_cooldown(seconds: float | None = None) -> float:
-    """Record an adaptive cooldown (30s -> 60s -> 120s) so back-to-back calls don't extend an IP ban."""
-    _, prev_level = _read_cooldown_state()
-    next_level = min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level)
-    duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[next_level]
+def set_cooldown(
+    seconds: float | None = None,
+    cooldown_file: Path = _COOLDOWN_FILE,
+    now: float | None = None,
+) -> float:
+    """Record an adaptive cooldown (15m -> 30m -> 60m) atomically under an exclusive lock."""
+    cur = time.time() if now is None else now
+    cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = _cooldown_lock_path(cooldown_file)
+    duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[0]
     try:
-        _STATE_DIR.mkdir(parents=True, exist_ok=True)
-        payload = {"until": round(time.time() + duration, 2), "level": min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level + 1)}
-        _COOLDOWN_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            prev_until, prev_level, _ = _read_cooldown_state(cooldown_file)
+            # Decay backoff level only if the previous cooldown expired over an hour ago
+            if prev_until > 0 and (cur - prev_until) > _COOLDOWN_DECAY_SEC:
+                prev_level = 0
+            next_level = min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level)
+            duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[next_level]
+            new_until = max(prev_until, cur + duration)
+            payload = {
+                "until": round(new_until, 4),
+                "level": min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level + 1),
+                "set_at": round(cur, 4),
+            }
+            tmp_path = cooldown_file.with_name(f"{cooldown_file.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, cooldown_file)
     except OSError:
         pass
     return duration
 
 
-def clear_cooldown() -> None:
-    """Reset adaptive cooldown once a live YouTube caption fetch succeeds."""
+def clear_cooldown(
+    started_at: float | None = None,
+    cooldown_file: Path = _COOLDOWN_FILE,
+) -> bool:
+    """Reset adaptive cooldown ONLY if no newer cooldown was written after `started_at`.
+
+    Returns True if a cooldown file was cleared, False if preserved (or absent).
+    """
+    if not cooldown_file.exists():
+        return False
+    lock_path = _cooldown_lock_path(cooldown_file)
     try:
-        if _COOLDOWN_FILE.exists():
-            _COOLDOWN_FILE.unlink()
+        cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            if not cooldown_file.exists():
+                return False
+            _, _, set_at = _read_cooldown_state(cooldown_file)
+            if started_at is not None and set_at >= started_at:
+                # A newer (or simultaneous) cooldown was set while this fetch was already in flight -> keep it!
+                return False
+            cooldown_file.unlink()
+            return True
     except OSError:
-        pass
+        return False
+
+
+def _classify_youtube_hop(url: str) -> str:
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:
+        return "http_request"
+    if "/youtubei/v1/player" in path:
+        return "innertube_player"
+    if "/api/timedtext" in path:
+        return "timedtext"
+    if path.startswith("/watch"):
+        return "watch_html"
+    return "http_request"
 
 
 class _TimeoutSession(requests.Session):
-    """`requests.Session` enforcing a hard connect/read timeout on every call so hung
-    YouTube sockets never outlive `asyncio.wait_for` and block process exit."""
+    """`requests.Session` enforcing a shared multi-hop deadline and abort event so
+    cancelled or timed-out fetches never issue another hop or hang past the deadline,
+    while logging every HTTP hop (`watch_html`, `innertube_player`, `timedtext`)."""
 
-    def __init__(self, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        timeout: float = 5.0,
+        deadline: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         super().__init__()
         self._default_timeout = timeout
+        self._deadline = deadline
+        self._cancel_event = cancel_event
 
     def request(self, method: str, url: str, **kwargs):
-        kwargs.setdefault("timeout", (3.0, self._default_timeout))
-        return super().request(method, url, **kwargs)
+        step = _classify_youtube_hop(url)
+        vid = getattr(_THREAD_LOCAL, "current_video_id", None)
+        log_path = getattr(_THREAD_LOCAL, "current_log_path", None)
+        cancel_ev = self._cancel_event or getattr(_THREAD_LOCAL, "cancel_event", None)
+        deadline = self._deadline if self._deadline is not None else getattr(_THREAD_LOCAL, "fetch_deadline", None)
+
+        if cancel_ev is not None and cancel_ev.is_set():
+            err = _FetchAbortedError("Fetch aborted before HTTP hop")
+            log_event(step=step, status="aborted", video_id=vid, error=err, log_path=log_path)
+            raise err
+
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                err = TimeoutError("Per-video fetch deadline exceeded")
+                log_event(step=step, status="timeout", video_id=vid, error=err, log_path=log_path)
+                raise err
+            kwargs["timeout"] = (min(3.0, remaining), remaining)
+        else:
+            kwargs.setdefault("timeout", (3.0, self._default_timeout))
+
+        t0 = time.perf_counter()
+        try:
+            resp = super().request(method, url, **kwargs)
+        except Exception as exc:
+            log_event(
+                step=step,
+                status="error",
+                video_id=vid,
+                error=exc,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                log_path=log_path,
+            )
+            raise
+
+        status_code = getattr(resp, "status_code", None)
+        status = str(status_code) if status_code is not None else "unknown"
+        err_msg: str | None = f"HTTP {status_code}" if isinstance(status_code, int) and status_code >= 400 else None
+        if err_msg is None:
+            try:
+                if step == "watch_html":
+                    body = resp.text or ""
+                    if 'class="g-recaptcha"' in body:
+                        status = "200:recaptcha"
+                        err_msg = "g-recaptcha challenge in watch HTML"
+                    elif 'action="https://consent.youtube.com/s"' in body:
+                        status = "200:consent"
+                elif step == "innertube_player":
+                    data = resp.json()
+                    if isinstance(data, dict):
+                        playability = data.get("playabilityStatus") or {}
+                        p_status = playability.get("status")
+                        if p_status and p_status != "OK":
+                            status = f"200:{p_status}"
+                            reason = playability.get("reason") or ""
+                            err_msg = f"{p_status}: {reason}".strip(": ")
+            except Exception:
+                pass
+
+        log_event(
+            step=step,
+            status=status,
+            video_id=vid,
+            error=err_msg,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            log_path=log_path,
+        )
+        return resp
 
 
-def _get_ytt_api(timeout: float = 5.0) -> YouTubeTranscriptApi:
-    """Reuse a thread-local `_TimeoutSession` (HTTP keep-alive + cookies + hard timeout)."""
-    api = getattr(_THREAD_LOCAL, "ytt_api", None)
-    if api is None:
-        session = _TimeoutSession(timeout=timeout)
-        session.headers.update({"Accept-Language": "en-US,en;q=0.9"})
-        api = YouTubeTranscriptApi(http_client=session)
-        _THREAD_LOCAL.ytt_api = api
-    return api
+def _abort_session(session_ref: dict | None) -> None:
+    if not session_ref:
+        return
+    sess = session_ref.get("session")
+    if sess is not None:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _get_ytt_api(
+    timeout: float = 5.0,
+    deadline: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[YouTubeTranscriptApi, _TimeoutSession]:
+    """Create a per-fetch `_TimeoutSession` (reused across the video's 3 hops and closed cleanly)."""
+    session = _TimeoutSession(timeout=timeout, deadline=deadline, cancel_event=cancel_event)
+    session.headers.update({"Accept-Language": "en-US,en;q=0.9"})
+    return YouTubeTranscriptApi(http_client=session), session
 
 
 # --- Search backends ---
@@ -269,13 +497,25 @@ def _parse_webvtt(vtt_text: str) -> list[dict]:
     return snippets
 
 
-def fetch_transcript_invidious(video_id: str, base_url: str = INVIDIOUS_BASE) -> tuple[list[dict], str] | None:
+def fetch_transcript_invidious(
+    video_id: str,
+    base_url: str = INVIDIOUS_BASE,
+    log_path: str | Path | None = None,
+) -> tuple[list[dict], str] | None:
     """Best-effort local Invidious `/api/v1/captions/<id>` fallback."""
+    t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(f"{base_url}/api/v1/captions/{video_id}", timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         captions = data.get("captions") or []
         if not captions:
+            log_event(
+                step="invidious_captions",
+                status="empty",
+                video_id=video_id,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                log_path=log_path,
+            )
             return None
         chosen = next(
             (c for c in captions if str(c.get("language_code", "")).startswith("en")),
@@ -283,15 +523,46 @@ def fetch_transcript_invidious(video_id: str, base_url: str = INVIDIOUS_BASE) ->
         )
         rel_url = chosen.get("url")
         if not rel_url:
+            log_event(
+                step="invidious_captions",
+                status="empty",
+                video_id=video_id,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                log_path=log_path,
+            )
             return None
         cap_url = rel_url if rel_url.startswith("http") else f"{base_url}{rel_url}"
         with urllib.request.urlopen(cap_url, timeout=5) as resp:
             vtt = resp.read().decode("utf-8", errors="replace")
         snippets = _parse_webvtt(vtt)
         if not snippets:
+            log_event(
+                step="invidious_captions",
+                status="empty",
+                video_id=video_id,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                log_path=log_path,
+            )
             return None
-        return snippets, (chosen.get("language_code") or "en")
-    except Exception:
+        lang = chosen.get("language_code") or "en"
+        log_event(
+            step="invidious_captions",
+            status="ok",
+            video_id=video_id,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"lang={lang} snippets={len(snippets)}",
+            log_path=log_path,
+        )
+        return snippets, lang
+    except Exception as exc:
+        log_event(
+            step="invidious_captions",
+            status="error",
+            video_id=video_id,
+            error=exc,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            log_path=log_path,
+        )
         return None
 
 
@@ -358,8 +629,9 @@ def fetch_transcript_api(
     video_id: str,
     english_only: bool = True,
     timeout: float = 5.0,
+    log_path: str | Path | None = None,
 ) -> tuple[list[dict], str]:
-    """Fetch transcript in a single `.list()` call using a reused HTTP session.
+    """Fetch transcript in a single `.list()` call using a per-fetch deadline-bound session.
 
     Uses structural track analysis (`select_transcript_track`) plus Zipfian English
     function-word verification to reject YouTube AI auto-dubs and mis-tagged ASR tracks
@@ -367,17 +639,39 @@ def fetch_transcript_api(
     """
     from .rank import is_spoken_english_text
 
-    ytt_api = _get_ytt_api(timeout=timeout)
-    all_tracks = list(ytt_api.list(video_id))
-    track, resolved_lang = select_transcript_track(all_tracks, english_only=english_only)
-    if track is None:
-        return [], resolved_lang
+    prev_vid = getattr(_THREAD_LOCAL, "current_video_id", None)
+    prev_log = getattr(_THREAD_LOCAL, "current_log_path", None)
+    cancel_ev = getattr(_THREAD_LOCAL, "cancel_event", None)
+    deadline = getattr(_THREAD_LOCAL, "fetch_deadline", None)
+    session_ref = getattr(_THREAD_LOCAL, "session_ref", None)
+    eff_deadline = deadline if deadline is not None else (time.monotonic() + max(0.5, float(timeout)))
 
-    snippets = track.fetch().to_raw_data()
-    if english_only and resolved_lang == "en" and not is_spoken_english_text(snippets):
-        # Catches non-English audio where YouTube ASR was mis-set to `en` (garbled phonetics)
-        return [], "non_en:asr_mismatch"
-    return snippets, resolved_lang
+    _THREAD_LOCAL.current_video_id = video_id
+    if log_path is not None:
+        _THREAD_LOCAL.current_log_path = log_path
+    ytt_api, session = _get_ytt_api(timeout=timeout, deadline=eff_deadline, cancel_event=cancel_ev)
+    if session_ref is not None:
+        session_ref["session"] = session
+    try:
+        all_tracks = list(ytt_api.list(video_id))
+        track, resolved_lang = select_transcript_track(all_tracks, english_only=english_only)
+        if track is None:
+            return [], resolved_lang
+
+        snippets = track.fetch().to_raw_data()
+        if english_only and resolved_lang == "en" and not is_spoken_english_text(snippets):
+            # Catches non-English audio where YouTube ASR was mis-set to `en` (garbled phonetics)
+            return [], "non_en:asr_mismatch"
+        return snippets, resolved_lang
+    finally:
+        if session_ref is not None:
+            session_ref.pop("session", None)
+        try:
+            session.close()
+        except Exception:
+            pass
+        _THREAD_LOCAL.current_video_id = prev_vid
+        _THREAD_LOCAL.current_log_path = prev_log
 
 
 async def fetch_one(
@@ -390,70 +684,228 @@ async def fetch_one(
     skip_live_youtube: bool = False,
     english_only: bool = True,
     invidious_cap_state: dict | None = None,
+    fetch_gap_min: float = DEFAULT_FETCH_GAP_MIN,
+    fetch_gap_max: float = DEFAULT_FETCH_GAP_MAX,
+    pacing_file: Path = _PACING_FILE,
+    live_lock_file: Path = _LIVE_LOCK_FILE,
+    cooldown_file: Path = _COOLDOWN_FILE,
+    non_en_ttl_sec: float = DEFAULT_NON_EN_SKIP_TTL_SEC,
+    log_path: str | Path | None = None,
 ) -> dict:
+    vid_id = video["id"]
+
     # 1. Cache check on the main loop (safe, instant, no SQLite lock contention)
-    cached = get_cached_transcript(video["id"], db_path=db_path)
+    cached = get_cached_transcript(vid_id, db_path=db_path)
     if cached is not None:
         transcript, lang = cached
         video["transcript"] = transcript
         video["lang"] = lang
         video["fetch_status"] = "cached"
         update_video_metadata(video, db_path=db_path)
-        if transcript and not has_indexed_chunks(video["id"], db_path=db_path):
-            index_transcript_chunks(video["id"], transcript, lang=lang, db_path=db_path)
+        if transcript and not has_indexed_chunks(vid_id, db_path=db_path):
+            index_transcript_chunks(vid_id, transcript, lang=lang, db_path=db_path)
+        log_event(
+            step="cache_hit",
+            status="cached",
+            video_id=vid_id,
+            detail=f"lang={lang} snippets={len(transcript)}",
+            log_path=log_path,
+        )
         return video
 
-    def _can_try_invidious_caps() -> bool:
-        if not invidious_up:
-            return False
-        if invidious_cap_state is not None and invidious_cap_state.get("broken"):
-            return False
-        return True
+    # 1b. Expiring non-English skip cache (bypassed completely when `--all-langs` sets english_only=False)
+    if english_only:
+        cached_skip_lang = get_cached_non_english_skip(vid_id, db_path=db_path)
+        if cached_skip_lang is not None:
+            video["transcript"] = []
+            video["lang"] = cached_skip_lang
+            video["fetch_status"] = "cached:non_en_skip"
+            log_event(
+                step="non_en_skip_cache",
+                status="skipped",
+                video_id=vid_id,
+                detail=f"lang={cached_skip_lang}",
+                log_path=log_path,
+            )
+            return video
 
-    async def _try_invidious_caps() -> tuple[list[dict], str] | None:
-        res = await asyncio.to_thread(fetch_transcript_invidious, video["id"])
-        if res is None and invidious_cap_state is not None:
-            # Stop hammering local Invidious /api/v1/captions if it returns HTTP 500/empty
-            invidious_cap_state["broken"] = True
-        return res
-
-    # 2. If in shared cooldown after a recent IpBlocked, skip direct YouTube requests
-    if skip_live_youtube:
-        if _can_try_invidious_caps():
-            inv_cap = await _try_invidious_caps()
-            if inv_cap is not None:
-                transcript, lang = inv_cap
-                video["transcript"] = transcript
-                video["lang"] = lang
-                video["fetch_status"] = "fetched:invidious"
-                save_cached_transcript(video, transcript, lang=lang, db_path=db_path)
-                index_transcript_chunks(video["id"], transcript, lang=lang, db_path=db_path)
-                return video
+    # 2. If in shared cooldown after a recent IpBlocked/RequestBlocked, stop ALL live fetching immediately
+    if skip_live_youtube or is_in_cooldown(cooldown_file=cooldown_file):
         video["transcript"] = []
         video["lang"] = "none"
         video["fetch_status"] = "transient:Cooldown"
+        log_event(
+            step="cooldown_skip",
+            status="transient:Cooldown",
+            video_id=vid_id,
+            log_path=log_path,
+        )
         return video
 
-    # 3. Live caption fetch under semaphore + cross-process polite pacing
+    # 3. Live caption fetch: strictly ONE at a time (in-process semaphore + cross-process lock)
+    #    with an uncapped configurable gap (default 5-10s) between consecutive live fetches.
+    #    Invariant: the worker thread MUST finish completely BEFORE `lock_fh` is released so
+    #    no background request ever continues after lock release (even on timeout or cancel).
     vid_start = time.perf_counter()
+    fetch_started_at = time.time()
+    lock_fh = None
+    saved_on_cancel = False
     try:
         async with sem:
-            wait_sec = _pace_live_fetch()
-            if wait_sec > 0:
-                await asyncio.sleep(wait_sec)
-            vid_start = time.perf_counter()
-            transcript, lang = await asyncio.wait_for(
-                asyncio.to_thread(fetch_transcript_api, video["id"], english_only, max(2.0, fetch_timeout - 0.5)),
-                timeout=fetch_timeout,
-            )
-        clear_cooldown()
+            lock_fh = await _acquire_cross_process_live_lock_async(live_lock_file)
+            live_attempted = False
+            try:
+                if is_in_cooldown(cooldown_file=cooldown_file):
+                    video["transcript"] = []
+                    video["lang"] = "none"
+                    video["fetch_status"] = "transient:Cooldown"
+                    log_event(
+                        step="cooldown_skip",
+                        status="transient:Cooldown",
+                        video_id=vid_id,
+                        log_path=log_path,
+                    )
+                    return video
+
+                wait_sec = compute_uncapped_fetch_wait(
+                    gap_min=fetch_gap_min, gap_max=fetch_gap_max, pacing_file=pacing_file
+                )
+                if wait_sec > 0:
+                    log_event(
+                        step="pacing_wait",
+                        status="waiting",
+                        video_id=vid_id,
+                        detail=f"wait_sec={wait_sec:.2f}",
+                        log_path=log_path,
+                    )
+                    await asyncio.sleep(wait_sec)
+
+                if is_in_cooldown(cooldown_file=cooldown_file):
+                    video["transcript"] = []
+                    video["lang"] = "none"
+                    video["fetch_status"] = "transient:Cooldown"
+                    log_event(
+                        step="cooldown_skip",
+                        status="transient:Cooldown",
+                        video_id=vid_id,
+                        log_path=log_path,
+                    )
+                    return video
+
+                vid_start = time.perf_counter()
+                fetch_started_at = time.time()
+                live_attempted = True
+                cancel_event = threading.Event()
+                session_ref: dict = {}
+                deadline = time.monotonic() + fetch_timeout
+
+                def _run_fetch_in_worker() -> tuple[list[dict], str]:
+                    prev_vid = getattr(_THREAD_LOCAL, "current_video_id", None)
+                    prev_log = getattr(_THREAD_LOCAL, "current_log_path", None)
+                    prev_ev = getattr(_THREAD_LOCAL, "cancel_event", None)
+                    prev_dl = getattr(_THREAD_LOCAL, "fetch_deadline", None)
+                    prev_sr = getattr(_THREAD_LOCAL, "session_ref", None)
+                    _THREAD_LOCAL.current_video_id = vid_id
+                    _THREAD_LOCAL.current_log_path = log_path
+                    _THREAD_LOCAL.cancel_event = cancel_event
+                    _THREAD_LOCAL.fetch_deadline = deadline
+                    _THREAD_LOCAL.session_ref = session_ref
+                    try:
+                        return fetch_transcript_api(vid_id, english_only, max(0.5, fetch_timeout))
+                    finally:
+                        _THREAD_LOCAL.current_video_id = prev_vid
+                        _THREAD_LOCAL.current_log_path = prev_log
+                        _THREAD_LOCAL.cancel_event = prev_ev
+                        _THREAD_LOCAL.fetch_deadline = prev_dl
+                        _THREAD_LOCAL.session_ref = prev_sr
+
+                loop = asyncio.get_running_loop()
+                worker = loop.run_in_executor(None, _run_fetch_in_worker)
+                try:
+                    done, _ = await asyncio.wait({worker}, timeout=fetch_timeout)
+                    if worker not in done:
+                        cancel_event.set()
+                        _abort_session(session_ref)
+                        # Strictly wait for worker thread exit BEFORE releasing the lock
+                        while not worker.done():
+                            try:
+                                await asyncio.shield(worker)
+                            except BaseException:
+                                if worker.done():
+                                    break
+                        raise TimeoutError(f"Transcript fetch exceeded {fetch_timeout:.1f}s")
+                    transcript, lang = worker.result()
+                except asyncio.CancelledError:
+                    cancel_event.set()
+                    _abort_session(session_ref)
+                    # Strictly wait for worker thread exit BEFORE releasing the lock
+                    while not worker.done():
+                        try:
+                            await asyncio.shield(worker)
+                        except BaseException:
+                            if worker.done():
+                                break
+                    # If the fetch already returned a valid transcript right as cancel arrived, save it!
+                    if worker.done() and not worker.cancelled() and worker.exception() is None:
+                        try:
+                            done_tr, done_lang = worker.result()
+                            if done_lang.startswith("non_en:"):
+                                native_l = done_lang.split(":", 1)[1]
+                                save_non_english_skip(vid_id, native_l, ttl_sec=non_en_ttl_sec, db_path=db_path)
+                                video["transcript"] = []
+                                video["lang"] = native_l
+                                video["fetch_status"] = "skipped:non_en_track"
+                            else:
+                                save_cached_transcript(video, done_tr, lang=done_lang, db_path=db_path)
+                                index_transcript_chunks(vid_id, done_tr, lang=done_lang, db_path=db_path)
+                                video["transcript"] = done_tr
+                                video["lang"] = done_lang
+                                video["fetch_status"] = "fetched"
+                            saved_on_cancel = True
+                        except Exception:
+                            pass
+                    raise
+                except Exception as exc:
+                    if type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
+                        # Set cooldown atomically WHILE STILL HOLDING `lock_fh` so neither
+                        # queued tasks nor sibling processes can fire another live request.
+                        cd_sec = set_cooldown(cooldown_file=cooldown_file)
+                        video["cooldown_sec"] = cd_sec
+                        log_event(
+                            step="cooldown_set",
+                            status=f"transient:{type(exc).__name__}",
+                            video_id=vid_id,
+                            error=f"Cooldown set for {int(cd_sec)}s after first block",
+                            log_path=log_path,
+                        )
+                    raise
+            finally:
+                if live_attempted:
+                    # Record live YouTube hit time even on error/timeout so the next request honors the full gap
+                    record_live_fetch_timestamp(pacing_file=pacing_file)
+                _release_cross_process_live_lock(lock_fh)
+                lock_fh = None
+
+        clear_cooldown(started_at=fetch_started_at, cooldown_file=cooldown_file)
         if lang.startswith("non_en:"):
             native_lang = lang.split(":", 1)[1]
             video["transcript"] = []
             video["lang"] = native_lang
             video["fetch_status"] = "skipped:non_en_track"
+            save_non_english_skip(
+                vid_id, native_lang, ttl_sec=non_en_ttl_sec, db_path=db_path
+            )
+            elapsed_ms = (time.perf_counter() - vid_start) * 1000.0
+            log_event(
+                step="fetch_transcript",
+                status="skipped:non_en_track",
+                video_id=vid_id,
+                elapsed_ms=elapsed_ms,
+                detail=f"lang={native_lang}",
+                log_path=log_path,
+            )
             log(
-                f"  [{video['id']}] non-English track ({native_lang}, skipped download) in {time.perf_counter() - vid_start:.2f}s",
+                f"  [{vid_id}] non-English track ({native_lang}, skipped & cached skip) in {elapsed_ms / 1000.0:.2f}s",
                 quiet=quiet,
             )
             return video
@@ -462,9 +914,18 @@ async def fetch_one(
         video["lang"] = lang
         video["fetch_status"] = "fetched"
         save_cached_transcript(video, transcript, lang=lang, db_path=db_path)
-        index_transcript_chunks(video["id"], transcript, lang=lang, db_path=db_path)
+        index_transcript_chunks(vid_id, transcript, lang=lang, db_path=db_path)
+        elapsed_ms = (time.perf_counter() - vid_start) * 1000.0
+        log_event(
+            step="fetch_transcript",
+            status="fetched",
+            video_id=vid_id,
+            elapsed_ms=elapsed_ms,
+            detail=f"lang={lang} snippets={len(transcript)}",
+            log_path=log_path,
+        )
         log(
-            f"  [{video['id']}] ({lang}) {len(transcript)} snippets in {time.perf_counter() - vid_start:.2f}s",
+            f"  [{vid_id}] ({lang}) {len(transcript)} snippets in {elapsed_ms / 1000.0:.2f}s",
             quiet=quiet,
         )
     except PERMANENT_TRANSCRIPT_ERRORS as exc:
@@ -472,37 +933,48 @@ async def fetch_one(
         video["lang"] = "none"
         video["fetch_status"] = "no_captions"
         save_cached_transcript(video, [], lang="none", db_path=db_path)
+        elapsed_ms = (time.perf_counter() - vid_start) * 1000.0
+        log_event(
+            step="fetch_transcript",
+            status="no_captions",
+            video_id=vid_id,
+            error=exc,
+            elapsed_ms=elapsed_ms,
+            log_path=log_path,
+        )
         log(
-            f"  [{video['id']}] no captions ({type(exc).__name__}, cached) in {time.perf_counter() - vid_start:.2f}s",
+            f"  [{vid_id}] no captions ({type(exc).__name__}, cached) in {elapsed_ms / 1000.0:.2f}s",
             quiet=quiet,
         )
-    except asyncio.CancelledError:
-        video["transcript"] = []
-        video["lang"] = "none"
-        video["fetch_status"] = "cancelled_early"
+    except asyncio.CancelledError as exc:
+        if not saved_on_cancel:
+            video["transcript"] = []
+            video["lang"] = "none"
+            video["fetch_status"] = "cancelled_early"
+        log_event(
+            step="fetch_transcript",
+            status=video["fetch_status"],
+            video_id=vid_id,
+            error=exc,
+            elapsed_ms=(time.perf_counter() - vid_start) * 1000.0,
+            log_path=log_path,
+        )
         raise
     except Exception as exc:
-        # Before giving up on a throttled video, try local Invidious captions once if healthy
-        if _can_try_invidious_caps() and type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
-            inv_cap = await _try_invidious_caps()
-            if inv_cap is not None:
-                transcript, lang = inv_cap
-                video["transcript"] = transcript
-                video["lang"] = lang
-                video["fetch_status"] = "fetched:invidious"
-                save_cached_transcript(video, transcript, lang=lang, db_path=db_path)
-                index_transcript_chunks(video["id"], transcript, lang=lang, db_path=db_path)
-                log(
-                    f"  [{video['id']}] ({lang}) via Invidious captions ({len(transcript)} snippets)",
-                    quiet=quiet,
-                )
-                return video
-
         video["transcript"] = []
         video["lang"] = "none"
         video["fetch_status"] = f"transient:{type(exc).__name__}"
+        elapsed_ms = (time.perf_counter() - vid_start) * 1000.0
+        log_event(
+            step="fetch_transcript",
+            status=video["fetch_status"],
+            video_id=vid_id,
+            error=exc,
+            elapsed_ms=elapsed_ms,
+            log_path=log_path,
+        )
         log(
-            f"  [{video['id']}] transient failure ({type(exc).__name__}) in {time.perf_counter() - vid_start:.2f}s",
+            f"  [{vid_id}] transient failure ({type(exc).__name__}) in {elapsed_ms / 1000.0:.2f}s",
             quiet=quiet,
         )
     return video
@@ -511,24 +983,49 @@ async def fetch_one(
 async def fetch_candidates(
     query: str,
     max_results: int = 12,
-    max_concurrency: int = 2,
+    max_concurrency: int = 1,
     fetch_timeout: float = 6.0,
+    fetch_gap_min: float = DEFAULT_FETCH_GAP_MIN,
+    fetch_gap_max: float = DEFAULT_FETCH_GAP_MAX,
     db_path: str = DB_PATH,
     quiet: bool = False,
+    log_path: str | Path | None = None,
+    cooldown_file: Path = _COOLDOWN_FILE,
 ) -> list[dict]:
-    """Search candidate videos and populate/index their transcripts concurrently."""
+    """Search candidate videos and populate/index their transcripts one live fetch at a time."""
     init_db(db_path)
+    in_cd = is_in_cooldown(cooldown_file=cooldown_file)
     inv_up = check_invidious_is_up()
+    videos: list[dict] = []
     if inv_up:
         try:
             videos = search_with_invidious(query, max_results=max_results)
-        except Exception:
-            videos = search_with_ytdlp(query, max_results=max_results)
+            log_event(step="invidious_search", status="ok", detail=f"candidates={len(videos)}", log_path=log_path)
+        except Exception as exc:
+            log_event(step="invidious_search", status="error", error=exc, log_path=log_path)
+            if in_cd:
+                log_event(
+                    step="ytdlp_search",
+                    status="skipped_cooldown",
+                    error="Active cooldown; skipped fallback yt-dlp search",
+                    log_path=log_path,
+                )
+            else:
+                videos = search_with_ytdlp(query, max_results=max_results)
+                log_event(step="ytdlp_search", status="ok", detail=f"candidates={len(videos)}", log_path=log_path)
+    elif in_cd:
+        log_event(
+            step="ytdlp_search",
+            status="skipped_cooldown",
+            error="Active cooldown; skipped fallback yt-dlp search",
+            log_path=log_path,
+        )
     else:
         videos = search_with_ytdlp(query, max_results=max_results)
+        log_event(step="ytdlp_search", status="ok", detail=f"candidates={len(videos)}", log_path=log_path)
 
-    in_cd = is_in_cooldown()
-    sem = asyncio.Semaphore(max_concurrency)
+    sem = asyncio.Semaphore(1)  # Strictly one live fetch at a time
+    inv_cap_state: dict = {"broken": False}
     await asyncio.gather(
         *(
             fetch_one(
@@ -539,6 +1036,11 @@ async def fetch_candidates(
                 quiet=quiet,
                 invidious_up=inv_up,
                 skip_live_youtube=in_cd,
+                invidious_cap_state=inv_cap_state,
+                fetch_gap_min=fetch_gap_min,
+                fetch_gap_max=fetch_gap_max,
+                cooldown_file=cooldown_file,
+                log_path=log_path,
             )
             for v in videos
         )

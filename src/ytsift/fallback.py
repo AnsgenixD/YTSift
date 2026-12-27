@@ -11,11 +11,14 @@ Zero word/phrase blocklists — engineered structurally from IR principles:
 from __future__ import annotations
 
 from contextlib import closing
+from pathlib import Path
 import re
 import sqlite3
+import time
 
 from .cache import DB_PATH, record_and_find_channel_templates
-from .fetch import search_with_ytdlp
+from .events import log_event
+from .fetch import is_in_cooldown, search_with_ytdlp
 from .rank import build_fts5_or_query, query_tokens, score_blend_results
 
 # Pure syntax patterns (URLs, handles, chapter timestamps, sentence splits) — NO phrase blocklists
@@ -131,25 +134,60 @@ def clean_description_excerpt(
     return " ".join(candidates).strip()
 
 
+_BLOCK_STATUSES = {"transient:IpBlocked", "transient:RequestBlocked", "transient:Cooldown"}
+
+
 def rank_metadata_fallback(
     query: str,
     blocked_videos: list[dict],
     db_path: str = DB_PATH,
+    allow_ytdlp_enrich: bool = True,
+    cooldown_file: Path | None = None,
+    log_path: str | Path | None = None,
 ) -> list[dict]:
-    """Rank transiently blocked videos using Title + Description + Channel."""
+    """Rank transiently blocked videos using Title + Description + Channel.
+
+    Never calls `search_with_ytdlp` during an IP block or active cooldown so fallback
+    ranking never adds direct YouTube traffic while the IP is throttled.
+    """
     fts_query = build_fts5_or_query(query)
     q_tokens = query_tokens(query)
     if not blocked_videos or not fts_query:
         return []
 
+    has_block_status = any(str(v.get("fetch_status", "")) in _BLOCK_STATUSES for v in blocked_videos)
+    cd_active = is_in_cooldown() if cooldown_file is None else is_in_cooldown(cooldown_file=cooldown_file)
+    can_enrich = allow_ytdlp_enrich and (not has_block_status) and (not cd_active)
     if all(not v.get("description") for v in blocked_videos):
-        try:
-            yt_meta = {x["id"]: x for x in search_with_ytdlp(query, max_results=len(blocked_videos) + 3)}
-            for v in blocked_videos:
-                if v["id"] in yt_meta and yt_meta[v["id"]].get("description"):
-                    v["description"] = yt_meta[v["id"]]["description"]
-        except Exception:
-            pass
+        if can_enrich:
+            t0 = time.perf_counter()
+            try:
+                yt_meta = {x["id"]: x for x in search_with_ytdlp(query, max_results=len(blocked_videos) + 3)}
+                for v in blocked_videos:
+                    if v["id"] in yt_meta and yt_meta[v["id"]].get("description"):
+                        v["description"] = yt_meta[v["id"]]["description"]
+                log_event(
+                    step="fallback_ytdlp_enrich",
+                    status="ok",
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    detail=f"enriched={len(yt_meta)}",
+                    log_path=log_path,
+                )
+            except Exception as exc:
+                log_event(
+                    step="fallback_ytdlp_enrich",
+                    status="error",
+                    error=exc,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                    log_path=log_path,
+                )
+        else:
+            log_event(
+                step="fallback_ytdlp_enrich",
+                status="skipped_blocked",
+                detail=f"videos={len(blocked_videos)}",
+                log_path=log_path,
+            )
 
     # Discover channel-wide repeating description templates across videos (stored in SQLite)
     observations: list[tuple[str, str, str]] = []

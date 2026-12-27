@@ -1,13 +1,32 @@
 """Offline unit tests for `ytsift` (zero network requests)."""
 from __future__ import annotations
 
+import asyncio
+from datetime import datetime
+import json
 import os
+from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
+
+import requests
 
 from ytsift import engine
-from ytsift.fetch import _parse_webvtt, select_transcript_track
+from ytsift.fetch import (
+    _THREAD_LOCAL,
+    _TimeoutSession,
+    _parse_webvtt,
+    clear_cooldown,
+    compute_uncapped_fetch_wait,
+    fetch_one,
+    is_in_cooldown,
+    record_live_fetch_timestamp,
+    select_transcript_track,
+    set_cooldown,
+)
 from ytsift.rank import is_spoken_english_text
 
 
@@ -15,9 +34,16 @@ class YtSiftEngineTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.db_path = os.path.join(self._tmp.name, "test_transcripts.db")
+        self.log_path = os.path.join(self._tmp.name, "events.jsonl")
+        self._prev_log_env = os.environ.get("YTSIFT_LOG_PATH")
+        os.environ["YTSIFT_LOG_PATH"] = self.log_path
         engine.init_db(self.db_path)
 
     def tearDown(self) -> None:
+        if self._prev_log_env is None:
+            os.environ.pop("YTSIFT_LOG_PATH", None)
+        else:
+            os.environ["YTSIFT_LOG_PATH"] = self._prev_log_env
         self._tmp.cleanup()
 
     def test_fts5_query_sanitization_and_stopwords(self) -> None:
@@ -211,6 +237,789 @@ class YtSiftEngineTests(unittest.TestCase):
         self.assertEqual(len(parsed), 2)
         self.assertEqual(parsed[0]["text"], "Hello world")
         self.assertAlmostEqual(parsed[1]["start"], 62.25)
+
+    def test_step1_success_does_not_clear_newer_cooldown(self) -> None:
+        cd_file = Path(self._tmp.name) / ".block_until"
+        # Older cooldown set at t=1000, expires at t=1030
+        set_cooldown(seconds=30.0, cooldown_file=cd_file, now=1000.0)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=1010.0))
+
+        # A fetch starts at t=1035 (after old cooldown expired)
+        fetch_started = 1035.0
+        # While that fetch is in flight, another task hits IpBlocked at t=1036 and sets a NEWER cooldown
+        set_cooldown(seconds=60.0, cooldown_file=cd_file, now=1036.0)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=1040.0))
+
+        # The earlier fetch succeeds at t=1037 and tries to clear_cooldown(started_at=1035.0)
+        cleared = clear_cooldown(started_at=fetch_started, cooldown_file=cd_file)
+        self.assertFalse(cleared)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=1040.0))
+
+        # Later, a NEW fetch that started AFTER t=1036 (e.g. t=1100) succeeds -> CAN clear!
+        cleared_after = clear_cooldown(started_at=1100.0, cooldown_file=cd_file)
+        self.assertTrue(cleared_after)
+        self.assertFalse(is_in_cooldown(cooldown_file=cd_file, now=1101.0))
+
+    def test_step2_no_fallback_ytdlp_during_block_or_cooldown(self) -> None:
+        from ytsift import fallback
+
+        blocked_vids = [
+            {
+                "id": "blk1",
+                "title": "8051 Interrupt Registers IE IP",
+                "description": "",
+                "channel": "EngChan",
+                "views": 50000,
+                "upload_date": 1730000000,
+                "fetch_status": "transient:IpBlocked",
+            }
+        ]
+        # Case A: video itself has transient:IpBlocked -> yt-dlp must NOT be called
+        with patch.object(fallback, "search_with_ytdlp") as mock_ytdlp, patch.object(
+            fallback, "is_in_cooldown", return_value=False
+        ):
+            res = fallback.rank_metadata_fallback("8051 interrupt registers", blocked_vids, db_path=self.db_path)
+            mock_ytdlp.assert_not_called()
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0]["video_id"], "blk1")
+
+        # Case B: active cooldown with generic TimeoutError video -> yt-dlp must NOT be called
+        timeout_vids = [dict(blocked_vids[0], fetch_status="transient:TimeoutError")]
+        with patch.object(fallback, "search_with_ytdlp") as mock_ytdlp, patch.object(
+            fallback, "is_in_cooldown", return_value=True
+        ):
+            res = fallback.rank_metadata_fallback("8051 interrupt registers", timeout_vids, db_path=self.db_path)
+            mock_ytdlp.assert_not_called()
+            self.assertEqual(len(res), 1)
+
+        # Case C: search-stage fallback to yt-dlp when Invidious fails or is offline during cooldown -> must NOT call yt-dlp
+        cd_file = Path(self._tmp.name) / ".block_until"
+        set_cooldown(seconds=60.0, cooldown_file=cd_file)
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", side_effect=OSError("invidious down")
+        ), patch("ytsift.engine.search_with_ytdlp") as mock_engine_ytdlp:
+            out = engine.search_and_rank(
+                query="8051 interrupt registers",
+                db_path=self.db_path,
+                quiet=True,
+                cooldown_file=cd_file,
+            )
+            mock_engine_ytdlp.assert_not_called()
+            self.assertEqual(out["search_source"], "cooldown_skipped_ytdlp")
+            self.assertTrue(out["provisional"])
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_engine_ytdlp:
+            out2 = engine.search_and_rank(
+                query="8051 interrupt registers",
+                db_path=self.db_path,
+                quiet=True,
+                cooldown_file=cd_file,
+            )
+            mock_engine_ytdlp.assert_not_called()
+            self.assertEqual(out2["search_source"], "cooldown_skipped_ytdlp")
+            self.assertTrue(out2["provisional"])
+
+    def test_step3_single_live_fetch_and_uncapped_gap(self) -> None:
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # 1. Verify no cap shortens a 5-10s (or even 15-20s) gap
+        record_live_fetch_timestamp(pacing_file=pacing_file, now=2000.0)
+        wait_5_10 = compute_uncapped_fetch_wait(gap_min=5.0, gap_max=10.0, pacing_file=pacing_file, now=2000.0)
+        self.assertGreaterEqual(wait_5_10, 5.0)
+        self.assertLessEqual(wait_5_10, 10.0)
+
+        wait_15_20 = compute_uncapped_fetch_wait(gap_min=15.0, gap_max=20.0, pacing_file=pacing_file, now=2000.0)
+        self.assertGreaterEqual(wait_15_20, 15.0)
+        self.assertLessEqual(wait_15_20, 20.0)
+
+        # 2. Verify strictly 1 live fetch at a time and uncapped gap sleeps across 3 concurrent tasks
+        pacing_file.unlink()
+        active = 0
+        max_active = 0
+        slept_gaps: list[float] = []
+
+        def fake_fetch(vid: str, english_only: bool = True, timeout: float = 5.0):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            time.sleep(0.02)
+            active -= 1
+            return ([{"text": f"8051 interrupt tutorial for {vid}", "start": 0.0, "duration": 5.0}], "en")
+
+        async def fake_sleep(sec: float) -> None:
+            slept_gaps.append(sec)
+
+        videos = [
+            {"id": f"v_{i}", "title": f"Vid {i}", "views": 5000, "upload_date": 1730000000}
+            for i in range(3)
+        ]
+
+        async def run_three() -> None:
+            sem = asyncio.Semaphore(1)
+            with patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch), patch(
+                "ytsift.fetch.asyncio.sleep", side_effect=fake_sleep
+            ):
+                await asyncio.gather(
+                    *(
+                        fetch_one(
+                            v,
+                            sem,
+                            db_path=self.db_path,
+                            quiet=True,
+                            fetch_gap_min=5.0,
+                            fetch_gap_max=10.0,
+                            pacing_file=pacing_file,
+                            live_lock_file=lock_file,
+                            cooldown_file=cd_file,
+                        )
+                        for v in videos
+                    )
+                )
+
+        asyncio.run(run_three())
+        self.assertEqual(max_active, 1)
+        # First video fetches immediately; videos 2 and 3 must both observe uncapped 5-10s waits
+        self.assertEqual(len(slept_gaps), 2)
+        for g in slept_gaps:
+            self.assertGreaterEqual(g, 4.9)
+            self.assertLessEqual(g, 10.0)
+
+    def test_step4_fetch_all_pending_resume_and_provisional(self) -> None:
+        from youtube_transcript_api import IpBlocked
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        fake_candidates = [
+            {
+                "id": f"cand_{i}",
+                "title": f"8051 Interrupt Lecture Part {i}",
+                "description": "",
+                "channel": "EngTeacher",
+                "duration": 600,
+                "views": 10000 + i * 1000,
+                "upload_date": 1730000000,
+            }
+            for i in range(8)
+        ]
+
+        # Pass 1: fetch_all=True; first 2 succeed, 3rd hits IpBlocked -> stops IMMEDIATELY, saves 6 pending
+        pass1_calls: list[str] = []
+
+        def fake_fetch_pass1(vid: str, english_only: bool = True, timeout: float = 5.0):
+            pass1_calls.append(vid)
+            if len(pass1_calls) <= 2:
+                return ([{"text": f"8051 interrupt enable register IE explained in {vid}", "start": 10.0, "duration": 5.0}], "en")
+            raise IpBlocked(vid)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", return_value=[dict(c) for c in fake_candidates]
+        ) as mock_search, patch(
+            "ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_pass1
+        ), patch("ytsift.fetch.fetch_transcript_invidious", return_value=None), patch(
+            "ytsift.fallback.search_with_ytdlp"
+        ) as mock_fb_ytdlp:
+            res1 = engine.search_and_rank(
+                query="8051 interrupt enable register",
+                max_results=8,
+                top_k=4,
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+            )
+            mock_search.assert_called_once()
+            mock_fb_ytdlp.assert_not_called()
+
+        # Stopped on the very first IpBlocked (2 succeeded + 1 blocked = 3 total calls)
+        self.assertEqual(len(pass1_calls), 3)
+        self.assertTrue(res1["provisional"])
+        self.assertEqual(res1["ranking_status"], "provisional")
+        self.assertEqual(res1["pending_count"], 6)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file))
+
+        # Simulate cooldown expiry
+        cd_file.unlink()
+
+        # Pass 2: resume=True with empty query -> auto-picks latest pending query, zero YouTube search calls!
+        pass2_calls: list[str] = []
+
+        def fake_fetch_pass2(vid: str, english_only: bool = True, timeout: float = 5.0):
+            pass2_calls.append(vid)
+            return ([{"text": f"8051 interrupt enable register IE deep dive in {vid}", "start": 45.0, "duration": 5.0}], "en")
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_invidious"
+        ) as mock_inv, patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_ytdlp, patch(
+            "ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_pass2
+        ):
+            res2 = engine.search_and_rank(
+                query="",
+                top_k=4,
+                resume=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+            )
+            mock_inv.assert_not_called()
+            mock_ytdlp.assert_not_called()
+
+        # Only the 6 previously pending videos should be fetched (the 2 cached ones were skipped!)
+        self.assertEqual(len(pass2_calls), 6)
+        self.assertEqual(set(pass1_calls[:2]).isdisjoint(set(pass2_calls)), True)
+        self.assertFalse(res2["provisional"])
+        self.assertEqual(res2["ranking_status"], "complete")
+        self.assertEqual(res2["pending_count"], 0)
+        self.assertEqual(len(res2["results"]), 4)
+
+    def test_step5_non_english_skip_cache_expiry_and_all_langs(self) -> None:
+        from ytsift.cache import get_cached_non_english_skip, save_non_english_skip
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        vid = {"id": "hi_vid1", "title": "8051 Memory Lecture", "views": 80000, "upload_date": 1730000000}
+        calls: list[bool] = []
+
+        def fake_fetch(video_id: str, english_only: bool = True, timeout: float = 5.0):
+            calls.append(english_only)
+            if english_only:
+                return [], "non_en:dubbed_from_hi"
+            return ([{"text": "hindi native caption content", "start": 0.0, "duration": 5.0}], "hi")
+
+        async def run_one(english_only: bool) -> dict:
+            sem = asyncio.Semaphore(1)
+            v_copy = dict(vid)
+            with patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
+                return await fetch_one(
+                    v_copy,
+                    sem,
+                    db_path=self.db_path,
+                    quiet=True,
+                    english_only=english_only,
+                    fetch_gap_min=0.0,
+                    fetch_gap_max=0.0,
+                    pacing_file=pacing_file,
+                    live_lock_file=lock_file,
+                    cooldown_file=cd_file,
+                    non_en_ttl_sec=3600.0,
+                )
+
+        # 1. First English run hits YouTube once and caches the skip (NOT in transcripts table)
+        out1 = asyncio.run(run_one(english_only=True))
+        self.assertEqual(out1["fetch_status"], "skipped:non_en_track")
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(engine.get_cached_transcript("hi_vid1", db_path=self.db_path))
+        self.assertEqual(get_cached_non_english_skip("hi_vid1", db_path=self.db_path), "dubbed_from_hi")
+
+        # 2. Second English run before expiry skips WITHOUT hitting YouTube (calls still 1)
+        out2 = asyncio.run(run_one(english_only=True))
+        self.assertEqual(out2["fetch_status"], "cached:non_en_skip")
+        self.assertEqual(len(calls), 1)
+
+        # 3. `--all-langs` (english_only=False) bypasses skip cache and fetches real Hindi transcript!
+        out3 = asyncio.run(run_one(english_only=False))
+        self.assertEqual(out3["fetch_status"], "fetched")
+        self.assertEqual(out3["lang"], "hi")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(engine.get_cached_transcript("hi_vid1", db_path=self.db_path))
+
+        # 4. Expiry check: save an entry at t=1000 with TTL=60s -> valid at 1030, expired at 1070
+        save_non_english_skip("exp_vid", "hi", ttl_sec=60.0, db_path=self.db_path, now=1000.0)
+        self.assertEqual(get_cached_non_english_skip("exp_vid", db_path=self.db_path, now=1030.0), "hi")
+        self.assertIsNone(get_cached_non_english_skip("exp_vid", db_path=self.db_path, now=1070.0))
+
+    def test_step6_structured_event_logging(self) -> None:
+        from youtube_transcript_api import IpBlocked, TranscriptsDisabled
+
+        step6_log = Path(self._tmp.name) / "step6_events.jsonl"
+
+        # Part A: Per-hop HTTP logging via _TimeoutSession (watch_html, innertube_player, timedtext, timeout)
+        fake_responses = [
+            SimpleNamespace(status_code=200, text="<html>ok</html>"),
+            SimpleNamespace(
+                status_code=200,
+                text="{}",
+                json=lambda: {"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"}},
+            ),
+            SimpleNamespace(status_code=429, text="Too Many Requests"),
+            requests.ReadTimeout("timed out reading timedtext"),
+        ]
+
+        def fake_super_request(self_sess, method, url, **kwargs):
+            nxt = fake_responses.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        sess = _TimeoutSession(timeout=2.0)
+        _THREAD_LOCAL.current_video_id = "hopVid12345"
+        _THREAD_LOCAL.current_log_path = step6_log
+        try:
+            with patch.object(requests.Session, "request", fake_super_request):
+                sess.request("GET", "https://www.youtube.com/watch?v=hopVid12345")
+                sess.request("POST", "https://www.youtube.com/youtubei/v1/player?key=abc")
+                sess.request("GET", "https://www.youtube.com/api/timedtext?v=hopVid12345&lang=en")
+                with self.assertRaises(requests.ReadTimeout):
+                    sess.request("GET", "https://www.youtube.com/api/timedtext?v=hopVid12345&lang=en")
+        finally:
+            _THREAD_LOCAL.current_video_id = None
+            _THREAD_LOCAL.current_log_path = None
+            sess.close()
+
+        hop_events = [json.loads(line) for line in step6_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(hop_events), 4)
+        for ev in hop_events:
+            for req_key in ("time", "video_id", "step", "status", "error"):
+                self.assertIn(req_key, ev)
+            # Verify valid ISO-8601 UTC timestamp
+            datetime.fromisoformat(ev["time"].replace("Z", "+00:00"))
+            self.assertEqual(ev["video_id"], "hopVid12345")
+
+        self.assertEqual((hop_events[0]["step"], hop_events[0]["status"], hop_events[0]["error"]), ("watch_html", "200", None))
+        self.assertEqual(hop_events[1]["step"], "innertube_player")
+        self.assertEqual(hop_events[1]["status"], "200:LOGIN_REQUIRED")
+        self.assertIn("not a bot", hop_events[1]["error"])
+        self.assertEqual((hop_events[2]["step"], hop_events[2]["status"], hop_events[2]["error"]), ("timedtext", "429", "HTTP 429"))
+        self.assertEqual(hop_events[3]["step"], "timedtext")
+        self.assertEqual(hop_events[3]["status"], "error")
+        self.assertIn("ReadTimeout", hop_events[3]["error"])
+
+        # Part B: End-to-end offline pipeline logging (search, cache, non_en skip, no_captions, IpBlocked, breaker, fallback, query_done)
+        pipe_log = Path(self._tmp.name) / "pipe_events.jsonl"
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # Seed 1 cached video and 1 cached non-English skip
+        cached_vid = {"id": "v_cached", "title": "8051 Serial Port Cached", "views": 50000, "upload_date": 1730000000}
+        snips = [{"text": "8051 serial port SCON register explained clearly", "start": 12.0, "duration": 5.0}]
+        engine.save_cached_transcript(cached_vid, snips, lang="en", db_path=self.db_path)
+        engine.index_transcript_chunks("v_cached", snips, lang="en", db_path=self.db_path)
+        from ytsift.cache import save_non_english_skip
+
+        save_non_english_skip("v_skip_hi", "dubbed_from_hi", ttl_sec=3600.0, db_path=self.db_path)
+
+        candidates = [
+            dict(cached_vid, description="", channel="ChA", duration=300),
+            {"id": "v_skip_hi", "title": "8051 Serial Port", "description": "", "channel": "ChB", "duration": 300, "views": 40000, "upload_date": 1730000000},
+            {"id": "v_nocap", "title": "8051 Serial Port NoCap", "description": "", "channel": "ChC", "duration": 300, "views": 30000, "upload_date": 1730000000},
+            {"id": "v_blk1", "title": "8051 Serial Port Blk1", "description": "", "channel": "ChD", "duration": 300, "views": 20000, "upload_date": 1730000000},
+            {"id": "v_blk2", "title": "8051 Serial Port Blk2", "description": "", "channel": "ChE", "duration": 300, "views": 15000, "upload_date": 1730000000},
+            {"id": "v_blk3", "title": "8051 Serial Port Blk3", "description": "", "channel": "ChF", "duration": 300, "views": 10000, "upload_date": 1730000000},
+        ]
+
+        def fake_fetch(vid: str, english_only: bool = True, timeout: float = 5.0, log_path=None):
+            if vid == "v_nocap":
+                raise TranscriptsDisabled(vid)
+            raise IpBlocked(vid)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", return_value=candidates
+        ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch), patch(
+            "ytsift.fetch.fetch_transcript_invidious", return_value=None
+        ):
+            res = engine.search_and_rank(
+                query="8051 serial port SCON",
+                max_results=6,
+                top_k=4,
+                fetch_all=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,  # Must STILL write structured events.jsonl even when -q silences stderr!
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                log_path=pipe_log,
+            )
+
+        self.assertTrue(res["provisional"])
+        events = [json.loads(line) for line in pipe_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        steps = {e["step"] for e in events}
+        self.assertTrue(
+            {
+                "invidious_search",
+                "cache_hit",
+                "non_en_skip_cache",
+                "fetch_transcript",
+                "circuit_breaker",
+                "fallback_ytdlp_enrich",
+                "metadata_fallback",
+                "query_done",
+            }.issubset(steps)
+        )
+        # Every line has time, video_id, step, status, error
+        for ev in events:
+            for req_key in ("time", "video_id", "step", "status", "error"):
+                self.assertIn(req_key, ev)
+
+        # Verify specific error & video_id bindings
+        nocap_ev = next(e for e in events if e["step"] == "fetch_transcript" and e["video_id"] == "v_nocap")
+        self.assertEqual(nocap_ev["status"], "no_captions")
+        self.assertIn("TranscriptsDisabled", nocap_ev["error"])
+
+        blk_evs = [e for e in events if e["step"] == "fetch_transcript" and e["status"] == "transient:IpBlocked"]
+        self.assertEqual(len(blk_evs), 1)
+        self.assertTrue(all("IpBlocked" in (e["error"] or "") for e in blk_evs))
+
+        cb_ev = next(e for e in events if e["step"] == "circuit_breaker")
+        self.assertEqual(cb_ev["status"], "transient:IpBlocked")
+        self.assertIn("cooldown=900s", cb_ev["error"])
+
+        fb_skip = next(e for e in events if e["step"] == "fallback_ytdlp_enrich")
+        self.assertEqual(fb_skip["status"], "skipped_blocked")
+
+        done_ev = next(e for e in events if e["step"] == "query_done")
+        self.assertEqual(done_ev["status"], "provisional")
+
+    def test_first_block_stops_all_and_escalates_15m_to_60m(self) -> None:
+        from youtube_transcript_api import IpBlocked, RequestBlocked
+
+        cd_file = Path(self._tmp.name) / ".block_until"
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+
+        # 1. Verify cooldown escalation ladder: 15m (900s) -> 30m (1800s) -> 60m (3600s cap)
+        d1 = set_cooldown(cooldown_file=cd_file, now=10_000.0)
+        self.assertEqual(d1, 900.0)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=10_899.0))
+        self.assertFalse(is_in_cooldown(cooldown_file=cd_file, now=10_901.0))
+
+        # Repeat right after 15m expiry -> escalates to 30m (1800s)
+        d2 = set_cooldown(cooldown_file=cd_file, now=10_910.0)
+        self.assertEqual(d2, 1800.0)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=12_709.0))
+
+        # Repeat after 30m expiry -> escalates to 60m (3600s)
+        d3 = set_cooldown(cooldown_file=cd_file, now=12_720.0)
+        self.assertEqual(d3, 3600.0)
+        self.assertTrue(is_in_cooldown(cooldown_file=cd_file, now=16_319.0))
+
+        # Further repeat stays capped at 60m (3600s)
+        d4 = set_cooldown(cooldown_file=cd_file, now=16_330.0)
+        self.assertEqual(d4, 3600.0)
+
+        # After a later successful fetch clears cooldown, next block starts back at 15m (900s)
+        self.assertTrue(clear_cooldown(started_at=20_000.0, cooldown_file=cd_file))
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=20_010.0), 900.0)
+        cd_file.unlink()
+
+        # 2. Verify FIRST IpBlocked OR FIRST RequestBlocked stops all live fetching immediately (1 call out of 5)
+        for exc_cls in (IpBlocked, RequestBlocked):
+            if cd_file.exists():
+                cd_file.unlink()
+            calls: list[str] = []
+            cands = [
+                {
+                    "id": f"{exc_cls.__name__}_{i}",
+                    "title": f"8051 Timers Lecture {i}",
+                    "description": "",
+                    "channel": "EngCh",
+                    "duration": 400,
+                    "views": 20000,
+                    "upload_date": 1730000000,
+                }
+                for i in range(5)
+            ]
+
+            def fail_immediately(vid: str, english_only: bool = True, timeout: float = 5.0):
+                calls.append(vid)
+                raise exc_cls(vid)
+
+            with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+                "ytsift.engine.search_with_invidious", return_value=cands
+            ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fail_immediately), patch(
+                "ytsift.fetch.fetch_transcript_invidious"
+            ) as mock_inv_caps:
+                res = engine.search_and_rank(
+                    query=f"8051 timers {exc_cls.__name__}",
+                    max_results=5,
+                    top_k=3,
+                    fetch_all=True,
+                    fetch_gap_min=0.0,
+                    fetch_gap_max=0.0,
+                    db_path=self.db_path,
+                    quiet=True,
+                    pacing_file=pacing_file,
+                    live_lock_file=lock_file,
+                    cooldown_file=cd_file,
+                )
+                # Zero secondary live fetches & zero Invidious caption attempts after block
+                self.assertEqual(len(calls), 1)
+                mock_inv_caps.assert_not_called()
+                self.assertTrue(is_in_cooldown(cooldown_file=cd_file))
+                self.assertTrue(res["provisional"])
+                self.assertEqual(res["pending_count"], 5)
+
+    def test_list_pending_and_resume_all(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from youtube_transcript_api import IpBlocked
+        from ytsift.cache import list_pending_queries, save_query_candidates_state
+        from ytsift.cli import main as cli_main
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # Seed two pending queries in SQLite
+        q1_cands = [
+            {"id": "q1_v1", "title": "8086 segmentation explained", "description": "", "channel": "Ch1", "duration": 300, "views": 30000, "upload_date": 1730000000},
+            {"id": "q1_v2", "title": "8086 physical address", "description": "", "channel": "Ch1", "duration": 300, "views": 25000, "upload_date": 1730000000},
+        ]
+        q2_cands = [
+            {"id": "q2_v1", "title": "8051 serial UART modes", "description": "", "channel": "Ch2", "duration": 300, "views": 40000, "upload_date": 1730000000},
+        ]
+        save_query_candidates_state("8086 segmentation", done_videos=[], pending_videos=q1_cands, lang="en", db_path=self.db_path)
+        time.sleep(0.01)
+        save_query_candidates_state("8051 serial uart", done_videos=[], pending_videos=q2_cands, lang="en", db_path=self.db_path)
+
+        # 1. list_pending_queries and CLI `--list-pending --json -q`
+        listed = list_pending_queries(db_path=self.db_path)
+        self.assertEqual([x["query"] for x in listed], ["8086 segmentation", "8051 serial uart"])
+        self.assertEqual([x["pending_count"] for x in listed], [2, 1])
+
+        buf = io.StringIO()
+        prev_db_env = os.environ.get("YTSIFT_DB_PATH")
+        os.environ["YTSIFT_DB_PATH"] = self.db_path
+        try:
+            with redirect_stdout(buf):
+                rc = cli_main(["--list-pending", "--json", "-q"])
+        finally:
+            if prev_db_env is None:
+                os.environ.pop("YTSIFT_DB_PATH", None)
+            else:
+                os.environ["YTSIFT_DB_PATH"] = prev_db_env
+        self.assertEqual(rc, 0)
+        cli_listed = json.loads(buf.getvalue())["pending_queries"]
+        self.assertEqual(len(cli_listed), 2)
+
+        # 2. resume_all_pending stops immediately if IpBlocked hits mid-way, preserving remaining queries
+        calls_run1: list[str] = []
+
+        def fake_partial(vid: str, english_only: bool = True, timeout: float = 5.0):
+            calls_run1.append(vid)
+            if vid == "q1_v1":
+                return ([{"text": "8086 segmentation divides memory into 64KB segments", "start": 10.0, "duration": 5.0}], "en")
+            raise IpBlocked(vid)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_ytdlp, patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_partial):
+            s1 = engine.resume_all_pending(
+                top_k=3,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+            )
+            mock_ytdlp.assert_not_called()
+
+        self.assertTrue(s1["stopped_by_cooldown"])
+        self.assertTrue(s1["provisional"])
+        self.assertEqual(s1["queries_attempted"], 1)  # Never started q2 after q1 hit IpBlocked
+        self.assertEqual(calls_run1, ["q1_v1", "q1_v2"])
+        self.assertEqual(len(s1["remaining_pending_queries"]), 2)
+        by_q = {x["query"]: x for x in s1["remaining_pending_queries"]}
+        # q1_v1 stayed done while q1_v2 stayed pending; q2 stayed untouched
+        self.assertEqual(by_q["8086 segmentation"]["done_count"], 1)
+        self.assertEqual(by_q["8086 segmentation"]["pending_count"], 1)
+        self.assertEqual(by_q["8051 serial uart"]["done_count"], 0)
+        self.assertEqual(by_q["8051 serial uart"]["pending_count"], 1)
+
+        # 3. After cooldown clears, resume_all_pending finishes ALL remaining queries without re-fetching q1_v1
+        cd_file.unlink()
+        calls_run2: list[str] = []
+
+        def fake_complete(vid: str, english_only: bool = True, timeout: float = 5.0):
+            calls_run2.append(vid)
+            return ([{"text": f"8086 segmentation and 8051 serial uart explained in {vid}", "start": 20.0, "duration": 5.0}], "en")
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_ytdlp, patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_complete):
+            s2 = engine.resume_all_pending(
+                top_k=3,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+            )
+            mock_ytdlp.assert_not_called()
+
+        self.assertEqual(set(calls_run2), {"q1_v2", "q2_v1"})
+        self.assertEqual(len(calls_run2), 2)
+        self.assertFalse(s2["provisional"])
+        self.assertEqual(s2["ranking_status"], "complete")
+        self.assertEqual(s2["queries_completed"], 2)
+        self.assertEqual(list_pending_queries(db_path=self.db_path), [])
+
+    def test_interrupt_preserves_finished_fetches_and_lock_waits_for_worker(self) -> None:
+        import fcntl
+        import threading
+        from ytsift.cache import list_pending_queries, load_query_candidates_state
+        from ytsift.fetch import _FetchAbortedError
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # Part A: Interrupt mid-run (simulating Ctrl+C / CancelledError)
+        # Videos 0 & 1 finish; video 2 starts and holds a worker while task is cancelled;
+        # Verify: (a) videos 0 & 1 stay committed in transcripts + marked done in pending_fetches,
+        #         (b) lock stays held while worker is running and worker has exited when lock is released!
+        cands = [
+            {
+                "id": f"int_v{i}",
+                "title": f"8051 Addressing Modes Part {i}",
+                "description": "",
+                "channel": "EngProf",
+                "duration": 300,
+                "views": 40000 - i * 1000,
+                "upload_date": 1730000000,
+            }
+            for i in range(5)
+        ]
+
+        v2_entered = threading.Event()
+        worker_running = False
+        lock_was_held_while_worker_ran = False
+
+        def is_lock_held_externally() -> bool:
+            with open(lock_file, "a+", encoding="utf-8") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+
+        def fake_fetch_interrupt(vid: str, english_only: bool = True, timeout: float = 5.0):
+            nonlocal worker_running, lock_was_held_while_worker_ran
+            if vid in ("int_v0", "int_v1"):
+                return ([{"text": f"8051 addressing modes explained in {vid}", "start": 5.0, "duration": 5.0}], "en")
+            worker_running = True
+            v2_entered.set()
+            # Keep running briefly after cancel arrives so we can verify lock is NOT released early
+            cancel_ev = getattr(_THREAD_LOCAL, "cancel_event", None)
+            if cancel_ev is not None:
+                cancel_ev.wait(timeout=1.0)
+            time.sleep(0.08)
+            lock_was_held_while_worker_ran = is_lock_held_externally()
+            worker_running = False
+            raise _FetchAbortedError("stopped on cancel")
+
+        async def run_and_interrupt() -> None:
+            with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+                "ytsift.engine.search_with_invidious", return_value=[dict(c) for c in cands]
+            ), patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch_interrupt):
+                main_task = asyncio.create_task(
+                    engine._search_and_rank_async(
+                        query="8051 addressing modes",
+                        max_results=5,
+                        top_k=3,
+                        fetch_all=True,
+                        fetch_gap_min=0.0,
+                        fetch_gap_max=0.0,
+                        db_path=self.db_path,
+                        quiet=True,
+                        pacing_file=pacing_file,
+                        live_lock_file=lock_file,
+                        cooldown_file=cd_file,
+                    )
+                )
+                while not v2_entered.is_set():
+                    await asyncio.sleep(0.01)
+                main_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await main_task
+
+        asyncio.run(run_and_interrupt())
+
+        # Invariant 1: Lock stayed held while worker finished unwinding, and worker is DONE now
+        self.assertTrue(lock_was_held_while_worker_ran)
+        self.assertFalse(worker_running)
+        self.assertFalse(is_lock_held_externally())
+
+        # Invariant 2: Finished fetches (int_v0, int_v1) stayed saved in SQLite & pending_fetches
+        self.assertIsNotNone(engine.get_cached_transcript("int_v0", db_path=self.db_path))
+        self.assertIsNotNone(engine.get_cached_transcript("int_v1", db_path=self.db_path))
+        self.assertIsNone(engine.get_cached_transcript("int_v2", db_path=self.db_path))
+
+        q_name, done_vids, pending_vids, _, _ = load_query_candidates_state("8051 addressing modes", db_path=self.db_path)
+        self.assertEqual(q_name, "8051 addressing modes")
+        self.assertEqual({v["id"] for v in done_vids}, {"int_v0", "int_v1"})
+        self.assertEqual({v["id"] for v in pending_vids}, {"int_v2", "int_v3", "int_v4"})
+        self.assertEqual(len(list_pending_queries(db_path=self.db_path)), 1)
+
+        # Part B: Verify timeout ALSO holds lock until worker thread exits & cancel_event blocks next hop
+        timeout_worker_running = False
+        timeout_lock_held = False
+
+        def slow_fetch(vid: str, english_only: bool = True, timeout: float = 5.0):
+            nonlocal timeout_worker_running, timeout_lock_held
+            timeout_worker_running = True
+            time.sleep(0.12)
+            timeout_lock_held = is_lock_held_externally()
+            timeout_worker_running = False
+            return ([{"text": "too late", "start": 0.0, "duration": 2.0}], "en")
+
+        async def run_timeout_one() -> dict:
+            sem = asyncio.Semaphore(1)
+            with patch("ytsift.fetch.fetch_transcript_api", side_effect=slow_fetch):
+                return await fetch_one(
+                    {"id": "slow_v", "title": "Slow", "views": 1000, "upload_date": 1730000000},
+                    sem,
+                    fetch_timeout=0.04,
+                    db_path=self.db_path,
+                    quiet=True,
+                    fetch_gap_min=0.0,
+                    fetch_gap_max=0.0,
+                    pacing_file=pacing_file,
+                    live_lock_file=lock_file,
+                    cooldown_file=cd_file,
+                )
+
+        out_to = asyncio.run(run_timeout_one())
+        self.assertEqual(out_to["fetch_status"], "transient:TimeoutError")
+        self.assertTrue(timeout_lock_held)
+        self.assertFalse(timeout_worker_running)
+        self.assertFalse(is_lock_held_externally())
+
+        # Part C: Verify _TimeoutSession refuses to send another HTTP hop once cancel_event is set
+        ev = threading.Event()
+        ev.set()
+        sess = _TimeoutSession(timeout=2.0, cancel_event=ev)
+        try:
+            with patch.object(requests.Session, "request") as mock_req:
+                with self.assertRaises(_FetchAbortedError):
+                    sess.request("POST", "https://www.youtube.com/youtubei/v1/player?key=abc")
+                mock_req.assert_not_called()
+        finally:
+            sess.close()
 
 
 if __name__ == "__main__":
