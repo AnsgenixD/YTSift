@@ -66,7 +66,7 @@ DEFAULT_FETCH_GAP_MIN = float(os.environ.get("YTSIFT_FETCH_GAP_MIN", "5.0"))
 DEFAULT_FETCH_GAP_MAX = float(os.environ.get("YTSIFT_FETCH_GAP_MAX", "10.0"))
 # First block -> 15 min, repeat -> 30 min, further repeats -> 60 min cap
 _COOLDOWN_STEPS_SEC = (900.0, 1800.0, 3600.0)
-_COOLDOWN_DECAY_SEC = 3600.0
+_COOLDOWN_DECAY_SEC = float(os.environ.get("YTSIFT_COOLDOWN_DECAY_SEC", "3600.0"))
 _THREAD_LOCAL = threading.local()
 
 
@@ -133,6 +133,15 @@ def _release_cross_process_live_lock(fh) -> None:
         pass
 
 
+def read_last_fetch_timestamp(pacing_file: Path = _PACING_FILE) -> float:
+    """Return the persisted timestamp of the last live YouTube fetch, or 0.0 if absent."""
+    try:
+        raw = pacing_file.read_text(encoding="utf-8").strip()
+        return float(raw) if raw else 0.0
+    except (OSError, ValueError):
+        return 0.0
+
+
 def compute_uncapped_fetch_wait(
     gap_min: float = DEFAULT_FETCH_GAP_MIN,
     gap_max: float = DEFAULT_FETCH_GAP_MAX,
@@ -143,11 +152,7 @@ def compute_uncapped_fetch_wait(
     lo = max(0.0, float(gap_min))
     hi = max(lo, float(gap_max))
     cur = time.time() if now is None else now
-    try:
-        raw = pacing_file.read_text(encoding="utf-8").strip()
-        last_ts = float(raw) if raw else 0.0
-    except (OSError, ValueError):
-        return 0.0
+    last_ts = read_last_fetch_timestamp(pacing_file)
     if last_ts <= 0.0:
         return 0.0
     chosen_gap = random.uniform(lo, hi) if hi > lo else lo
@@ -179,21 +184,21 @@ def _pace_live_fetch(
     return compute_uncapped_fetch_wait(gap_min=gap_min, gap_max=gap_max, pacing_file=pacing_file, now=now)
 
 
-def _read_cooldown_state(cooldown_file: Path = _COOLDOWN_FILE) -> tuple[float, int, float]:
-    """Return `(until_ts, level, set_at)` from the shared cooldown file."""
+def _read_cooldown_state(cooldown_file: Path = _COOLDOWN_FILE) -> tuple[float, int, float, float]:
+    """Return `(until_ts, level, set_at, last_cooldown_end)` from the shared cooldown file."""
     try:
         raw = cooldown_file.read_text(encoding="utf-8").strip()
         if raw.startswith("{"):
             data = json.loads(raw)
-            return (
-                float(data.get("until", 0.0)),
-                int(data.get("level", 0)),
-                float(data.get("set_at", 0.0)),
-            )
+            until = float(data.get("until", 0.0))
+            level = int(data.get("level", 0))
+            set_at = float(data.get("set_at", 0.0))
+            last_end = float(data.get("last_cooldown_end", max(until, set_at)))
+            return until, level, set_at, last_end
         until = float(raw)
-        return until, 1, 0.0
+        return until, 1, 0.0, until
     except (OSError, ValueError, TypeError):
-        return 0.0, 0, 0.0
+        return 0.0, 0, 0.0, 0.0
 
 
 def _cooldown_lock_path(cooldown_file: Path) -> Path:
@@ -202,17 +207,35 @@ def _cooldown_lock_path(cooldown_file: Path) -> Path:
 
 def is_in_cooldown(cooldown_file: Path = _COOLDOWN_FILE, now: float | None = None) -> bool:
     """Return True if a recent `IpBlocked` set a shared adaptive cooldown window."""
-    until_ts, _, _ = _read_cooldown_state(cooldown_file)
+    until_ts, _, _, _ = _read_cooldown_state(cooldown_file)
     cur = time.time() if now is None else now
     return cur < until_ts
+
+
+def _effective_cooldown_level(
+    level: int,
+    last_cooldown_end: float,
+    now: float,
+    decay_sec: float = _COOLDOWN_DECAY_SEC,
+) -> int:
+    """Decay repeat cooldown level by 1 step per `decay_sec` of quiet time after cooldown expiry."""
+    if level <= 0 or last_cooldown_end <= 0.0 or decay_sec <= 0.0:
+        return max(0, level)
+    quiet_elapsed = max(0.0, now - last_cooldown_end)
+    steps_decayed = int(quiet_elapsed // decay_sec)
+    return max(0, level - steps_decayed)
 
 
 def set_cooldown(
     seconds: float | None = None,
     cooldown_file: Path = _COOLDOWN_FILE,
     now: float | None = None,
+    decay_sec: float = _COOLDOWN_DECAY_SEC,
 ) -> float:
-    """Record an adaptive cooldown (15m -> 30m -> 60m) atomically under an exclusive lock."""
+    """Record an adaptive cooldown (15m -> 30m -> 60m) atomically under an exclusive lock.
+
+    Preserves repeat level across successful fetches and decays it gradually with quiet time.
+    """
     cur = time.time() if now is None else now
     cooldown_file.parent.mkdir(parents=True, exist_ok=True)
     lock_path = _cooldown_lock_path(cooldown_file)
@@ -221,17 +244,17 @@ def set_cooldown(
         with open(lock_path, "a+", encoding="utf-8") as lf:
             if fcntl is not None:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-            prev_until, prev_level, _ = _read_cooldown_state(cooldown_file)
-            # Decay backoff level only if the previous cooldown expired over an hour ago
-            if prev_until > 0 and (cur - prev_until) > _COOLDOWN_DECAY_SEC:
-                prev_level = 0
-            next_level = min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level)
-            duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[next_level]
+            prev_until, prev_level, _, prev_last_end = _read_cooldown_state(cooldown_file)
+            anchor = max(prev_until, prev_last_end)
+            eff_level = _effective_cooldown_level(prev_level, anchor, cur, decay_sec=decay_sec)
+            step_idx = min(len(_COOLDOWN_STEPS_SEC) - 1, eff_level)
+            duration = seconds if seconds is not None else _COOLDOWN_STEPS_SEC[step_idx]
             new_until = max(prev_until, cur + duration)
             payload = {
                 "until": round(new_until, 4),
-                "level": min(len(_COOLDOWN_STEPS_SEC) - 1, prev_level + 1),
+                "level": min(len(_COOLDOWN_STEPS_SEC) - 1, eff_level + 1),
                 "set_at": round(cur, 4),
+                "last_cooldown_end": round(new_until, 4),
             }
             tmp_path = cooldown_file.with_name(f"{cooldown_file.name}.{os.getpid()}.tmp")
             tmp_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -245,9 +268,10 @@ def clear_cooldown(
     started_at: float | None = None,
     cooldown_file: Path = _COOLDOWN_FILE,
 ) -> bool:
-    """Reset adaptive cooldown ONLY if no newer cooldown was written after `started_at`.
+    """Clear an active cooldown window ONLY if no newer cooldown was written after `started_at`.
 
-    Returns True if a cooldown file was cleared, False if preserved (or absent).
+    Keeps the repeat `level` and `last_cooldown_end` intact so repeat blocks still escalate
+    until quiet time decays the level naturally.
     """
     if not cooldown_file.exists():
         return False
@@ -259,11 +283,21 @@ def clear_cooldown(
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
             if not cooldown_file.exists():
                 return False
-            _, _, set_at = _read_cooldown_state(cooldown_file)
+            until_ts, level, set_at, last_end = _read_cooldown_state(cooldown_file)
             if started_at is not None and set_at >= started_at:
                 # A newer (or simultaneous) cooldown was set while this fetch was already in flight -> keep it!
                 return False
-            cooldown_file.unlink()
+            if until_ts <= 0.0:
+                return False
+            payload = {
+                "until": 0.0,
+                "level": level,
+                "set_at": round(set_at, 4),
+                "last_cooldown_end": round(max(until_ts, last_end), 4),
+            }
+            tmp_path = cooldown_file.with_name(f"{cooldown_file.name}.{os.getpid()}.tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, cooldown_file)
             return True
     except OSError:
         return False
@@ -646,18 +680,24 @@ async def fetch_one(
         return video
 
     # 3. Live caption fetch: strictly ONE at a time (in-process semaphore + cross-process lock)
-    #    with an uncapped configurable gap (default 5-10s) between consecutive live fetches.
-    #    Invariant: the worker thread MUST finish completely BEFORE `lock_fh` is released so
-    #    no background request ever continues after lock release (even on timeout or cancel).
+    #    with an uncapped configurable gap between consecutive live fetches.
+    #    Invariants:
+    #    - Never hold `.live_fetch.lock` while sleeping out the pacing gap (so interactive
+    #      searches are never blocked behind a background worker's long 15-30s gap).
+    #    - The worker thread MUST finish completely BEFORE `lock_fh` is released so no
+    #      background request ever continues after lock release (even on timeout or cancel).
     vid_start = time.perf_counter()
     fetch_started_at = time.time()
     lock_fh = None
     saved_on_cancel = False
     try:
         async with sem:
-            lock_fh = await _acquire_cross_process_live_lock_async(live_lock_file)
-            live_attempted = False
-            try:
+            lo_gap = max(0.0, float(fetch_gap_min))
+            hi_gap = max(lo_gap, float(fetch_gap_max))
+            last_seen_ts: float | None = None
+            chosen_gap = 0.0
+
+            while True:
                 if is_in_cooldown(cooldown_file=cooldown_file):
                     video["transcript"] = []
                     video["lang"] = "none"
@@ -670,63 +710,113 @@ async def fetch_one(
                     )
                     return video
 
-                wait_sec = compute_uncapped_fetch_wait(
-                    gap_min=fetch_gap_min, gap_max=fetch_gap_max, pacing_file=pacing_file
-                )
-                if wait_sec > 0:
-                    log_event(
-                        step="pacing_wait",
-                        status="waiting",
-                        video_id=vid_id,
-                        detail=f"wait_sec={wait_sec:.2f}",
-                        log_path=log_path,
-                    )
-                    await asyncio.sleep(wait_sec)
+                # Sleep out any pacing gap BEFORE acquiring the cross-process lock
+                cur_last_ts = read_last_fetch_timestamp(pacing_file)
+                if cur_last_ts > 0.0 and cur_last_ts != last_seen_ts:
+                    last_seen_ts = cur_last_ts
+                    chosen_gap = random.uniform(lo_gap, hi_gap) if hi_gap > lo_gap else lo_gap
+                    wait_sec = max(0.0, (cur_last_ts + chosen_gap) - time.time())
+                    if wait_sec > 0:
+                        log_event(
+                            step="pacing_wait",
+                            status="waiting",
+                            video_id=vid_id,
+                            detail=f"wait_sec={wait_sec:.2f}",
+                            log_path=log_path,
+                        )
+                        await asyncio.sleep(wait_sec)
+                        if is_in_cooldown(cooldown_file=cooldown_file):
+                            video["transcript"] = []
+                            video["lang"] = "none"
+                            video["fetch_status"] = "transient:Cooldown"
+                            log_event(
+                                step="cooldown_skip",
+                                status="transient:Cooldown",
+                                video_id=vid_id,
+                                log_path=log_path,
+                            )
+                            return video
 
-                if is_in_cooldown(cooldown_file=cooldown_file):
-                    video["transcript"] = []
-                    video["lang"] = "none"
-                    video["fetch_status"] = "transient:Cooldown"
-                    log_event(
-                        step="cooldown_skip",
-                        status="transient:Cooldown",
-                        video_id=vid_id,
-                        log_path=log_path,
-                    )
-                    return video
-
-                vid_start = time.perf_counter()
-                fetch_started_at = time.time()
-                live_attempted = True
-                cancel_event = threading.Event()
-                session_ref: dict = {}
-                deadline = time.monotonic() + fetch_timeout
-
-                def _run_fetch_in_worker() -> tuple[list[dict], str]:
-                    prev_vid = getattr(_THREAD_LOCAL, "current_video_id", None)
-                    prev_log = getattr(_THREAD_LOCAL, "current_log_path", None)
-                    prev_ev = getattr(_THREAD_LOCAL, "cancel_event", None)
-                    prev_dl = getattr(_THREAD_LOCAL, "fetch_deadline", None)
-                    prev_sr = getattr(_THREAD_LOCAL, "session_ref", None)
-                    _THREAD_LOCAL.current_video_id = vid_id
-                    _THREAD_LOCAL.current_log_path = log_path
-                    _THREAD_LOCAL.cancel_event = cancel_event
-                    _THREAD_LOCAL.fetch_deadline = deadline
-                    _THREAD_LOCAL.session_ref = session_ref
-                    try:
-                        return fetch_transcript_api(vid_id, english_only, max(0.5, fetch_timeout))
-                    finally:
-                        _THREAD_LOCAL.current_video_id = prev_vid
-                        _THREAD_LOCAL.current_log_path = prev_log
-                        _THREAD_LOCAL.cancel_event = prev_ev
-                        _THREAD_LOCAL.fetch_deadline = prev_dl
-                        _THREAD_LOCAL.session_ref = prev_sr
-
-                loop = asyncio.get_running_loop()
-                worker = loop.run_in_executor(None, _run_fetch_in_worker)
+                # Acquire the cross-process lock only when ready to issue the live fetch
+                lock_fh = await _acquire_cross_process_live_lock_async(live_lock_file)
+                live_attempted = False
                 try:
-                    done, _ = await asyncio.wait({worker}, timeout=fetch_timeout)
-                    if worker not in done:
+                    if is_in_cooldown(cooldown_file=cooldown_file):
+                        video["transcript"] = []
+                        video["lang"] = "none"
+                        video["fetch_status"] = "transient:Cooldown"
+                        log_event(
+                            step="cooldown_skip",
+                            status="transient:Cooldown",
+                            video_id=vid_id,
+                            log_path=log_path,
+                        )
+                        return video
+
+                    # If another process completed a live fetch while we were waiting, release
+                    # the lock immediately and sleep out the new gap outside the lock.
+                    fresh_last_ts = read_last_fetch_timestamp(pacing_file)
+                    if fresh_last_ts > 0.0 and (last_seen_ts is None or fresh_last_ts > last_seen_ts):
+                        last_seen_ts = fresh_last_ts
+                        chosen_gap = random.uniform(lo_gap, hi_gap) if hi_gap > lo_gap else lo_gap
+                        recheck_wait = max(0.0, (fresh_last_ts + chosen_gap) - time.time())
+                        if recheck_wait > 0:
+                            _release_cross_process_live_lock(lock_fh)
+                            lock_fh = None
+                            log_event(
+                                step="pacing_wait",
+                                status="waiting",
+                                video_id=vid_id,
+                                detail=f"wait_sec={recheck_wait:.2f}",
+                                log_path=log_path,
+                            )
+                            await asyncio.sleep(recheck_wait)
+                            continue
+
+                    vid_start = time.perf_counter()
+                    fetch_started_at = time.time()
+                    live_attempted = True
+                    cancel_event = threading.Event()
+                    session_ref: dict = {}
+                    deadline = time.monotonic() + fetch_timeout
+
+                    def _run_fetch_in_worker() -> tuple[list[dict], str]:
+                        prev_vid = getattr(_THREAD_LOCAL, "current_video_id", None)
+                        prev_log = getattr(_THREAD_LOCAL, "current_log_path", None)
+                        prev_ev = getattr(_THREAD_LOCAL, "cancel_event", None)
+                        prev_dl = getattr(_THREAD_LOCAL, "fetch_deadline", None)
+                        prev_sr = getattr(_THREAD_LOCAL, "session_ref", None)
+                        _THREAD_LOCAL.current_video_id = vid_id
+                        _THREAD_LOCAL.current_log_path = log_path
+                        _THREAD_LOCAL.cancel_event = cancel_event
+                        _THREAD_LOCAL.fetch_deadline = deadline
+                        _THREAD_LOCAL.session_ref = session_ref
+                        try:
+                            return fetch_transcript_api(vid_id, english_only, max(0.5, fetch_timeout))
+                        finally:
+                            _THREAD_LOCAL.current_video_id = prev_vid
+                            _THREAD_LOCAL.current_log_path = prev_log
+                            _THREAD_LOCAL.cancel_event = prev_ev
+                            _THREAD_LOCAL.fetch_deadline = prev_dl
+                            _THREAD_LOCAL.session_ref = prev_sr
+
+                    loop = asyncio.get_running_loop()
+                    worker = loop.run_in_executor(None, _run_fetch_in_worker)
+                    try:
+                        done, _ = await asyncio.wait({worker}, timeout=fetch_timeout)
+                        if worker not in done:
+                            cancel_event.set()
+                            _abort_session(session_ref)
+                            # Strictly wait for worker thread exit BEFORE releasing the lock
+                            while not worker.done():
+                                try:
+                                    await asyncio.shield(worker)
+                                except BaseException:
+                                    if worker.done():
+                                        break
+                            raise TimeoutError(f"Transcript fetch exceeded {fetch_timeout:.1f}s")
+                        transcript, lang = worker.result()
+                    except asyncio.CancelledError:
                         cancel_event.set()
                         _abort_session(session_ref)
                         # Strictly wait for worker thread exit BEFORE releasing the lock
@@ -736,58 +826,48 @@ async def fetch_one(
                             except BaseException:
                                 if worker.done():
                                     break
-                        raise TimeoutError(f"Transcript fetch exceeded {fetch_timeout:.1f}s")
-                    transcript, lang = worker.result()
-                except asyncio.CancelledError:
-                    cancel_event.set()
-                    _abort_session(session_ref)
-                    # Strictly wait for worker thread exit BEFORE releasing the lock
-                    while not worker.done():
-                        try:
-                            await asyncio.shield(worker)
-                        except BaseException:
-                            if worker.done():
-                                break
-                    # If the fetch already returned a valid transcript right as cancel arrived, save it!
-                    if worker.done() and not worker.cancelled() and worker.exception() is None:
-                        try:
-                            done_tr, done_lang = worker.result()
-                            if done_lang.startswith("non_en:"):
-                                native_l = done_lang.split(":", 1)[1]
-                                save_non_english_skip(vid_id, native_l, ttl_sec=non_en_ttl_sec, db_path=db_path)
-                                video["transcript"] = []
-                                video["lang"] = native_l
-                                video["fetch_status"] = "skipped:non_en_track"
-                            else:
-                                save_cached_transcript(video, done_tr, lang=done_lang, db_path=db_path)
-                                index_transcript_chunks(vid_id, done_tr, lang=done_lang, db_path=db_path)
-                                video["transcript"] = done_tr
-                                video["lang"] = done_lang
-                                video["fetch_status"] = "fetched"
-                            saved_on_cancel = True
-                        except Exception:
-                            pass
-                    raise
-                except Exception as exc:
-                    if type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
-                        # Set cooldown atomically WHILE STILL HOLDING `lock_fh` so neither
-                        # queued tasks nor sibling processes can fire another live request.
-                        cd_sec = set_cooldown(cooldown_file=cooldown_file)
-                        video["cooldown_sec"] = cd_sec
-                        log_event(
-                            step="cooldown_set",
-                            status=f"transient:{type(exc).__name__}",
-                            video_id=vid_id,
-                            error=f"Cooldown set for {int(cd_sec)}s after first block",
-                            log_path=log_path,
-                        )
-                    raise
-            finally:
-                if live_attempted:
-                    # Record live YouTube hit time even on error/timeout so the next request honors the full gap
-                    record_live_fetch_timestamp(pacing_file=pacing_file)
-                _release_cross_process_live_lock(lock_fh)
-                lock_fh = None
+                        # If the fetch already returned a valid transcript right as cancel arrived, save it!
+                        if worker.done() and not worker.cancelled() and worker.exception() is None:
+                            try:
+                                done_tr, done_lang = worker.result()
+                                if done_lang.startswith("non_en:"):
+                                    native_l = done_lang.split(":", 1)[1]
+                                    save_non_english_skip(vid_id, native_l, ttl_sec=non_en_ttl_sec, db_path=db_path)
+                                    video["transcript"] = []
+                                    video["lang"] = native_l
+                                    video["fetch_status"] = "skipped:non_en_track"
+                                else:
+                                    save_cached_transcript(video, done_tr, lang=done_lang, db_path=db_path)
+                                    index_transcript_chunks(vid_id, done_tr, lang=done_lang, db_path=db_path)
+                                    video["transcript"] = done_tr
+                                    video["lang"] = done_lang
+                                    video["fetch_status"] = "fetched"
+                                saved_on_cancel = True
+                            except Exception:
+                                pass
+                        raise
+                    except Exception as exc:
+                        if type(exc).__name__ in ("IpBlocked", "RequestBlocked"):
+                            # Set cooldown atomically WHILE STILL HOLDING `lock_fh` so neither
+                            # queued tasks nor sibling processes can fire another live request.
+                            cd_sec = set_cooldown(cooldown_file=cooldown_file)
+                            video["cooldown_sec"] = cd_sec
+                            log_event(
+                                step="cooldown_set",
+                                status=f"transient:{type(exc).__name__}",
+                                video_id=vid_id,
+                                error=f"Cooldown set for {int(cd_sec)}s after first block",
+                                log_path=log_path,
+                            )
+                        raise
+                    break
+                finally:
+                    if live_attempted:
+                        # Record live YouTube hit time even on error/timeout so the next request honors the full gap
+                        record_live_fetch_timestamp(pacing_file=pacing_file)
+                    if lock_fh is not None:
+                        _release_cross_process_live_lock(lock_fh)
+                        lock_fh = None
 
         clear_cooldown(started_at=fetch_started_at, cooldown_file=cooldown_file)
         if lang.startswith("non_en:"):

@@ -6,6 +6,7 @@ Guidelines for AI coding agents and contributors modifying this repository.
 
 - `src/ytsift/engine.py` — Thin pipeline orchestrator (multi-phrasing search & dedup, trusted-channel discovery/inclusion, `--resume`/`--resume-all`, candidate budgeting / `--fetch-all`, circuit breaker, provisional state, ranking, and early/middle/late 1-minute sampling).
 - `src/ytsift/trusted.py` — Trusted-channels config (`~/.config/ytsift/trusted_channels.json`, empty by default) and normalized channel matching.
+- `src/ytsift/worker.py` — Slow background queue drainer (`ytsift worker`) sharing `.live_fetch.lock`, `.last_fetch_ts`, and `.block_until` with configurable gap and rolling hourly cap (never initiates searches).
 - `src/ytsift/fetch.py` — Search backends (Invidious + `yt-dlp`), strictly serialized cross-process live caption fetcher with uncapped 5–10s pacing, first-block `15m → 30m → 60m` race-safe cooldowns, worker-exit-before-lock-release guarantee, and per-hop HTTP instrumentation.
 - `src/ytsift/cache.py` — SQLite (WAL) + FTS5 (`porter unicode61`) chunk index, `pending_fetches` resume queue, expiring `non_english_skips`, and `channel_sentence_fingerprints`.
 - `src/ytsift/rank.py` — BM25 + traction blend / RRF, structural spoken-language detection, and optional Cross-Encoder reranker.

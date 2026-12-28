@@ -24,12 +24,13 @@ from .rank import build_fts5_or_query, query_tokens, score_blend_results
 # Pure syntax patterns (URLs, handles, chapter timestamps, sentence splits) — NO phrase blocklists
 _URL_OR_HANDLE_RE = re.compile(r"(?:https?://\S+|www\.\S+|@\w+)")
 _CHAPTER_RE = re.compile(r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s*[-–—:|]?\s*(.+?)\s*$")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+_UNICODE_WORD_RE = re.compile(r"(?:[^\W_]|[\u0900-\u097F\u0980-\u0DFF])+", re.UNICODE)
 
 
 def _normalize_sentence(text: str) -> str:
     """Canonical lowercase token string used for cross-video channel boilerplate detection."""
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    return " ".join(_UNICODE_WORD_RE.findall(text.lower()))
 
 
 def _is_prose_sentence(text: str) -> bool:
@@ -115,7 +116,7 @@ def clean_description_excerpt(
     if q_tokens:
         scored: list[tuple[float, int, str]] = []
         for idx, sent in enumerate(candidates):
-            s_words = set(re.findall(r"\w+", sent.lower()))
+            s_words = set(_UNICODE_WORD_RE.findall(sent.lower()))
             # Prefix match handles simple plurals/stems (e.g. register <-> registers)
             hits = sum(
                 1 for t in q_tokens

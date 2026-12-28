@@ -15,10 +15,16 @@ When helping a user study a course, exam, or multi-topic goal:
 
 1. **Read the syllabus first:** If the user shares a syllabus, course outline, PDF, or revision notes, read it completely before searching. Extract the exact modules, sub-topics, target processor/architecture/version identifiers (e.g. `8086`, `8051`, `ARM7`, `Python 3`), and prerequisite order.
 2. **Ask preferences once:** Before running multi-topic searches, ask **once** for any unstated preferences — spoken language (English only vs. `--all-langs` / specific language variations), preferred style (quick overview vs. deep university lecture vs. worked exam/code examples), and any channels they already trust — then apply those answers across the whole session without re-asking on every topic.
-3. **Run `ytsift` with `--json -q`** so `stdout` is pure JSON and `stderr` progress logs are silenced:
+3. **For multi-topic syllabus requests (3+ topics), use `--queue-only`:** Enqueue all syllabus topics with `--queue-only --json -q` (using `-Q` phrasings and `--topic` if trusted channels are set) so candidates are searched and saved as pending without fetching any transcripts upfront. Then either fetch the user's immediate priority topic (`ytsift "<current topic>" --resume --json -q`) or let `ytsift worker` slowly drain the queue in the background (newly requested topics run first, and the worker releases `.live_fetch.lock` during its pacing waits so interactive searches are never stuck behind it).
+4. **For single-topic requests, run `ytsift` with `--json -q`** so `stdout` is pure JSON and `stderr` progress logs are silenced:
 
 ```bash
+# Single topic:
 ytsift "8086 stack operations push pop instructions" -Q "8086 stack pointer SP SS segment" -n 5 --json -q
+
+# Multi-topic syllabus queueing (no live caption fetches yet):
+ytsift "8086 architecture BIU EU" -Q "8086 memory segmentation" --queue-only --json -q
+ytsift "8086 stack operations push pop" -Q "8086 SP SS segment" --queue-only --json -q
 ```
 
 Exit codes: `0` = at least one match returned, `1` = no matches or error, `130` = interrupted. Keep the existing 1-at-a-time `5–10s` pacing and `15m → 30m → 60m` cooldown intact — never run parallel process storms or shorten pacing gaps.
@@ -38,7 +44,7 @@ Jamming a whole syllabus bullet into one query dilutes YouTube's candidate pool,
   ytsift "linker vs loader relocation" -Q "object file symbol resolution linking" -n 5 -m 8 --json -q
   ```
 - **Trusted channels & promising teachers:** Relevant videos from channels in `~/.config/ytsift/trusted_channels.json` (managed via `--add-trusted`, `--remove-trusted`, `--list-trusted`, or per-run `--trust-channel`) are always included alongside newly discovered teachers. When a strong teacher emerges on one syllabus topic, also search for that promising teacher on related syllabus topics (or offer to add them to trusted channels) while still keeping newly discovered channels in the mix.
-- **Search language variations when helpful:** If the user is open to non-English or bilingual explanations (e.g. Hindi/Hinglish/regional lectures), pass `--all-langs` and include phrasing/language variations via `-Q` so great regional teachers aren't missed. Keep default strict English filtering when the user wants English only.
+- **Search language variations when helpful:** If the user is open to non-English or bilingual explanations (e.g. Hindi/Hinglish/regional lectures), pass `--all-langs` and include **Hindi-script (Devanagari) search phrasings via `-Q`** (e.g. `-Q "8086 स्टैक पुश पॉप"` or `-Q "8086 इंटरप्ट वेक्टर टेबल"`) because Hindi YouTube ASR captions are transcribed in Devanagari script. Keep default strict English filtering when the user wants English only.
 
 ### B. Lead with exact technical identifiers & problem wording
 `ytsift` uses Porter-stemmed SQLite FTS5 BM25 over spoken transcripts, so exact identifiers (`8086`, `ARM7TDMI`, `asyncio.Semaphore`, `sqlite fts5`, `youtube-transcript-api`) beat vague phrasing.
@@ -74,7 +80,8 @@ If the three 1-minute samples aren't enough, **escalate cheaply** (because the t
 | **Longer samples from early, middle, and late** | `ytsift "<query>" -n 3 --sample-sec 90 --max-chars 5400 --json -q` | Widens each of the 3 samples from 60s to 90s. |
 | **Entire transcript of the top video(s)** | `ytsift "<query>" -n 1 --window-sec 0 --max-chars 0 --json -q` | `--window-sec 0` and `--max-chars 0` return the full transcript in `excerpt` (omitting `samples` to avoid duplication). Use only for `-n 1` or `-n 2` to avoid blowing up context. |
 | **Multiple distinct sections inside a long lecture** | `ytsift "<query>" -n 6 --moments 2 --json -q` | Returns up to 2 non-overlapping moments (`>= 90s` apart) per video—great for 45–90 min talks/lectures. |
-| **Query videos already fetched in this session** | `ytsift "<follow-up>" -n 5 --global-cache --json -q` | Searches the **entire** local SQLite cache across past queries (sub-50ms ranking, finds cross-topic gems). |
+| **Study what is already collected locally (zero network/queue changes)** | `ytsift "<topic>" --cache-only --all-langs --json -q` | Queries **only** local SQLite transcripts — makes zero YouTube/Invidious searches, zero transcript fetches, and zero changes to `pending_fetches`. Use this whenever studying material the worker has already collected. |
+| **Include older cached videos during a live search** | `ytsift "<follow-up>" -n 5 --global-cache --json -q` | **Still runs live search and fetching**, but widens ranking to include all previously cached videos in SQLite alongside current search hits. Do **not** use `--global-cache` when you want pure offline lookup — use `--cache-only` instead. |
 | **Fetch every eligible candidate & resume after blocks** | `ytsift "<query>" --fetch-all --json -q`, `ytsift --list-pending --json -q`, `ytsift --resume-all --json -q` | Queues all eligible candidates up to `-m`, saves pending ones on block or Ctrl+C, lists every pending query, and resumes them all sequentially without re-searching YouTube. |
 | **Non-English tutorials / lectures** | `ytsift "<query>" -n 5 --all-langs --json -q` | Default mode filters to native `en` captions and caches non-English skips with expiry. `--all-langs` bypasses `non_english_skips` completely. |
 | **Higher top-1 semantic precision** *(optional)* | `ytsift "<query>" -n 5 --rerank --json -q` | Runs the local Cross-Encoder (`ms-marco-MiniLM-L6-v2`) if PyTorch/`sentence-transformers` is installed. Slower cold start (10–20s). |
@@ -113,14 +120,14 @@ Also verify four technical signals in the JSON before answering:
 
 1. **`ranking_status` / `provisional` and `match_source`:**
    - `"ranking_status": "provisional"` (`"provisional": true`, `"pending_count" > 0`) → Some eligible candidates are still pending (e.g., due to budget, cooldown, or circuit breaker). Tell the user the ranking is provisional and offer to run `ytsift --resume` or `ytsift --resume-all` after the cooldown.
-   - `"match_source": "transcript"` → Verified spoken-caption match with grounded `samples` and `&t=<start_sec>s` link.
+   - `"match_source": "transcript"` → Verified spoken-caption match with start-of-lesson `url`, separate `matched_moment_url` pointing to the best match, and grounded `samples`.
    - `"match_source": "metadata_fallback"` → YouTube temporarily throttled live caption fetching (`IpBlocked` / network timeout / campus Wi-Fi). Ranked by Title + Description + Channel BM25 (with YouTube chapter timestamps when available). **Tell the user transparently** when a pick came from metadata fallback rather than a verified transcript (and note that you could not judge teaching style from spoken samples).
 2. **Stale / breaking-API check:**
    - Inspect `upload_timestamp` and the sample text for fast-moving libraries. A video with a great title can still teach a deprecated API (e.g., `get_transcript()` vs `YouTubeTranscriptApi().fetch()`). Prefer newer videos or warn the user if the transcript mentions legacy syntax.
 3. **Low-view slop check:**
    - `ytsift` already applies a smooth traction penalty (`views / (views + 2500)`), which suppresses `<5k`-view keyword-stuffed AI slideshows. If every result still has very low views (`<1k`), your query is probably too long or too narrow—**simplify or add phrasings via `-Q` and re-run**.
-4. **Always cite the timestamped `url`:**
-   - Give the user the exact `https://www.youtube.com/watch?v=...&t=<sec>s` link from the JSON, channel name (noting `[trusted]` vs. newly discovered when relevant), duration, view count, your teacher-quality verdict, and the short quoted evidence line with its timestamp.
+4. **Link to the start of the lesson by default (and cite matched moments separately):**
+   - Give the user the main `url` (`https://www.youtube.com/watch?v=...`, which starts at the beginning of the lesson so they aren't dropped near the end), and separately include `matched_moment_url` (which points to the matched moment) or sample timestamps when pointing to a specific explanation or quoted line, along with channel name (`[trusted]` vs. newly discovered), duration, view count, and your teacher-quality verdict.
 
 ---
 
@@ -140,9 +147,14 @@ Also verify four technical signals in the JSON before answering:
 | `--fetch-gap-min` | `5.0` | Minimum uncapped gap (seconds) between consecutive live caption fetches (`YTSIFT_FETCH_GAP_MIN`) |
 | `--fetch-gap-max` | `10.0` | Maximum uncapped gap (seconds) between consecutive live caption fetches (`YTSIFT_FETCH_GAP_MAX`) |
 | `--fetch-all` | `False` | Queue all eligible uncached candidates up to `-m` (default `12`) instead of capping at `max(top_k + 2, 5)` (default `7`) |
-| `--resume` | `False` | Resume one saved pending query from SQLite without re-searching YouTube |
-| `--list-pending` | `False` | List every saved query with pending candidates (`--json` supported) |
+| `--queue-only` | `False` | Search and save all eligible candidates as pending without fetching any transcripts (ideal for multi-topic syllabus queueing) |
+| `--cache-only` | `False` | Rank only already-cached local SQLite transcripts — zero searches, zero fetches, zero queue changes (use to study collected material) |
+| `--resume` | `False` | Resume one saved pending query (by exact name, 1-based `--list-pending` index, or newest if omitted) |
+| `--list-pending` | `False` | List every saved query with pending candidates, newest/current first (`--json` supported) |
+| `--remove-pending` | `[]` | Remove an individual pending query by exact name or 1-based index (keeps cached transcripts) |
 | `--resume-all` | `False` | Resume every saved pending query sequentially, stopping immediately if cooldown trips |
+| `ytsift worker` | — | Slowly drain `pending_fetches` (newest topic first) sharing lock & cooldown (`--gap-min`, `--gap-max`, `--max-per-hour`, `--once`); resolves user-saved `needs_search` queries after cooldown, never invents queries |
+| `--topic` | auto | Short topic name used when searching trusted channels (auto-derived to 2–3 core terms if omitted) |
 | `--trust-channel` | `[]` | Include relevant videos from this trusted channel for this run (repeatable) |
 | `--trusted-file` | `~/.config/ytsift/trusted_channels.json` | Override trusted-channels config file (`YTSIFT_TRUSTED_CHANNELS`) |
 | `--list-trusted` / `--add-trusted` / `--remove-trusted` | — | Inspect or edit configured trusted channels |
@@ -151,7 +163,7 @@ Also verify four technical signals in the JSON before answering:
 | `--moments` | `1` | Max distinct timestamped moments (`>= 90s` apart) per video |
 | `--rrf` | `False` | Use Reciprocal Rank Fusion ($k=60$) instead of reference-scale blend |
 | `--rerank` | `False` | Apply optional local Cross-Encoder reranker on top candidates |
-| `--global-cache` | `False` | Search entire local SQLite cache across past queries |
+| `--global-cache` | `False` | Still runs live search/fetching, while widening ranking to include older cached videos in SQLite (use `--cache-only` for pure local lookup) |
 | `--all-langs` | `False` | Include non-English caption tracks and bypass `non_english_skips` cache |
 | `--log-path` | `~/.cache/ytsift/events.jsonl` | Structured JSONL event log recording `time`, `video_id`, `step`, `status`, and `error` (`YTSIFT_LOG_PATH`) |
 
@@ -178,7 +190,10 @@ Also verify four technical signals in the JSON before answering:
       "channel": "Diego Ongaro",
       "trusted_channel": false,
       "matched_queries": ["raft consensus algorithm explained", "raft leader election log replication"],
-      "url": "https://www.youtube.com/watch?v=vYp4LYbnnW8&t=163s",
+      "url": "https://www.youtube.com/watch?v=vYp4LYbnnW8",
+      "matched_moment_sec": 163,
+      "matched_moment_timestamp": "2:43",
+      "matched_moment_url": "https://www.youtube.com/watch?v=vYp4LYbnnW8&t=163s",
       "duration_sec": 3628,
       "views": 116271,
       "upload_timestamp": 1482845184,

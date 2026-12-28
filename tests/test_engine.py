@@ -712,9 +712,12 @@ class YtSiftEngineTests(unittest.TestCase):
         d4 = set_cooldown(cooldown_file=cd_file, now=16_330.0)
         self.assertEqual(d4, 3600.0)
 
-        # After a later successful fetch clears cooldown, next block starts back at 15m (900s)
+        # After clear_cooldown right after expiry, repeat level is KEPT (stays escalated at 60m cap)
         self.assertTrue(clear_cooldown(started_at=20_000.0, cooldown_file=cd_file))
-        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=20_010.0), 900.0)
+        self.assertFalse(is_in_cooldown(cooldown_file=cd_file, now=20_001.0))
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=20_010.0), 3600.0)
+        # After 2+ hours of quiet time past expiry (23610 + 7300 = 30910), level decays back to 0 (900s)
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=30_910.0), 900.0)
         cd_file.unlink()
 
         # 2. Verify FIRST IpBlocked OR FIRST RequestBlocked stops all live fetching immediately (1 call out of 5)
@@ -784,10 +787,10 @@ class YtSiftEngineTests(unittest.TestCase):
         time.sleep(0.01)
         save_query_candidates_state("8051 serial uart", done_videos=[], pending_videos=q2_cands, lang="en", db_path=self.db_path)
 
-        # 1. list_pending_queries and CLI `--list-pending --json -q`
+        # 1. list_pending_queries (newest/current first!) and CLI `--list-pending --json -q`
         listed = list_pending_queries(db_path=self.db_path)
-        self.assertEqual([x["query"] for x in listed], ["8086 segmentation", "8051 serial uart"])
-        self.assertEqual([x["pending_count"] for x in listed], [2, 1])
+        self.assertEqual([x["query"] for x in listed], ["8051 serial uart", "8086 segmentation"])
+        self.assertEqual([x["pending_count"] for x in listed], [1, 2])
 
         buf = io.StringIO()
         prev_db_env = os.environ.get("YTSIFT_DB_PATH")
@@ -805,12 +808,13 @@ class YtSiftEngineTests(unittest.TestCase):
         self.assertEqual(len(cli_listed), 2)
 
         # 2. resume_all_pending stops immediately if IpBlocked hits mid-way, preserving remaining queries
+        #    (newest topic "8051 serial uart" runs first -> completes; then "8086 segmentation" hits IpBlocked on q1_v2)
         calls_run1: list[str] = []
 
         def fake_partial(vid: str, english_only: bool = True, timeout: float = 5.0):
             calls_run1.append(vid)
-            if vid == "q1_v1":
-                return ([{"text": "8086 segmentation divides memory into 64KB segments", "start": 10.0, "duration": 5.0}], "en")
+            if vid in ("q2_v1", "q1_v1"):
+                return ([{"text": f"8086 segmentation and 8051 serial uart explained in {vid}", "start": 10.0, "duration": 5.0}], "en")
             raise IpBlocked(vid)
 
         with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
@@ -830,17 +834,15 @@ class YtSiftEngineTests(unittest.TestCase):
 
         self.assertTrue(s1["stopped_by_cooldown"])
         self.assertTrue(s1["provisional"])
-        self.assertEqual(s1["queries_attempted"], 1)  # Never started q2 after q1 hit IpBlocked
-        self.assertEqual(calls_run1, ["q1_v1", "q1_v2"])
-        self.assertEqual(len(s1["remaining_pending_queries"]), 2)
+        self.assertEqual(s1["queries_attempted"], 2)
+        self.assertEqual(calls_run1, ["q2_v1", "q1_v1", "q1_v2"])
+        self.assertEqual(len(s1["remaining_pending_queries"]), 1)
         by_q = {x["query"]: x for x in s1["remaining_pending_queries"]}
-        # q1_v1 stayed done while q1_v2 stayed pending; q2 stayed untouched
+        # q1_v1 stayed done while q1_v2 stayed pending; q2 finished completely
         self.assertEqual(by_q["8086 segmentation"]["done_count"], 1)
         self.assertEqual(by_q["8086 segmentation"]["pending_count"], 1)
-        self.assertEqual(by_q["8051 serial uart"]["done_count"], 0)
-        self.assertEqual(by_q["8051 serial uart"]["pending_count"], 1)
 
-        # 3. After cooldown clears, resume_all_pending finishes ALL remaining queries without re-fetching q1_v1
+        # 3. After cooldown clears, resume_all_pending finishes remaining q1_v2 without re-fetching q1_v1/q2_v1
         cd_file.unlink()
         calls_run2: list[str] = []
 
@@ -863,11 +865,10 @@ class YtSiftEngineTests(unittest.TestCase):
             )
             mock_ytdlp.assert_not_called()
 
-        self.assertEqual(set(calls_run2), {"q1_v2", "q2_v1"})
-        self.assertEqual(len(calls_run2), 2)
+        self.assertEqual(calls_run2, ["q1_v2"])
         self.assertFalse(s2["provisional"])
         self.assertEqual(s2["ranking_status"], "complete")
-        self.assertEqual(s2["queries_completed"], 2)
+        self.assertEqual(s2["queries_completed"], 1)
         self.assertEqual(list_pending_queries(db_path=self.db_path), [])
 
     def test_interrupt_preserves_finished_fetches_and_lock_waits_for_worker(self) -> None:
@@ -1511,6 +1512,866 @@ class YtSiftEngineTests(unittest.TestCase):
         fetch_src = (repo_root / "src" / "ytsift" / "fetch.py").read_text(encoding="utf-8")
         self.assertNotIn("fetch_transcript_invidious", fetch_src)
         self.assertNotIn("_parse_webvtt", fetch_src)
+
+    def test_cooldown_keeps_level_after_success_and_decays_with_time(self) -> None:
+        cd_file = Path(self._tmp.name) / ".block_until"
+
+        # 1st block at t=10000 -> 15m (900s), until=10900, level=1
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=10_000.0, decay_sec=3600.0), 900.0)
+        # Fetch succeeds at t=10910 -> clears active window, KEEPS repeat level=1
+        self.assertTrue(clear_cooldown(started_at=10_905.0, cooldown_file=cd_file))
+        self.assertFalse(is_in_cooldown(cooldown_file=cd_file, now=10_911.0))
+
+        # 2nd block shortly after success (t=10920) -> escalates to 30m (1800s), until=12720, level=2
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=10_920.0, decay_sec=3600.0), 1800.0)
+        self.assertTrue(clear_cooldown(started_at=12_725.0, cooldown_file=cd_file))
+
+        # 3rd block shortly after -> escalates to 60m (3600s), until=16330, level=2 (cap)
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=12_730.0, decay_sec=3600.0), 3600.0)
+        self.assertTrue(clear_cooldown(started_at=16_335.0, cooldown_file=cd_file))
+
+        # Quiet for 1 decay interval (3600s past 16330 -> t=20000): level decays 2 -> 1 => 30m (1800s)
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=20_000.0, decay_sec=3600.0), 1800.0)
+        # Quiet for 2 decay intervals (7200s past 21800 -> t=29100): level decays 2 -> 0 => 15m (900s)
+        self.assertEqual(set_cooldown(cooldown_file=cd_file, now=29_100.0, decay_sec=3600.0), 900.0)
+
+    def test_worker_drains_newest_first_with_hourly_cap_cooldown_and_no_search(self) -> None:
+        from ytsift.cache import list_pending_queries, save_query_candidates_state
+        from ytsift.worker import run_worker
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+        hourly_file = Path(self._tmp.name) / ".worker_hourly.json"
+
+        # Seed older topic (8051) and newly requested topic (8086)
+        old_vids = [
+            {"id": "old_1", "title": "8051 Timers", "description": "", "channel": "Ch1", "duration": 300, "views": 10000, "upload_date": 1730000000},
+        ]
+        new_vids = [
+            {"id": "new_1", "title": "8086 Stack 1", "description": "", "channel": "Ch2", "duration": 300, "views": 20000, "upload_date": 1750000000},
+            {"id": "new_2", "title": "8086 Stack 2", "description": "", "channel": "Ch3", "duration": 300, "views": 25000, "upload_date": 1750000000},
+        ]
+        save_query_candidates_state("8051 timers", done_videos=[], pending_videos=old_vids, requested_at=1000.0, db_path=self.db_path)
+        save_query_candidates_state("8086 stack", done_videos=[], pending_videos=new_vids, requested_at=2000.0, db_path=self.db_path)
+
+        # 1. Worker stops immediately when shared cooldown is active (zero live fetches, zero searches)
+        set_cooldown(seconds=60.0, cooldown_file=cd_file)
+        with patch("ytsift.fetch.search_with_invidious") as mock_inv, patch(
+            "ytsift.fetch.search_with_ytdlp"
+        ) as mock_ytdlp, patch("ytsift.fetch.fetch_transcript_api") as mock_fetch:
+            s_cd = run_worker(
+                gap_min=0.0,
+                gap_max=0.0,
+                max_per_hour=2,
+                once=True,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                hourly_file=hourly_file,
+            )
+            mock_inv.assert_not_called()
+            mock_ytdlp.assert_not_called()
+            mock_fetch.assert_not_called()
+        self.assertEqual(s_cd["stop_reason"], "cooldown")
+        self.assertEqual(s_cd["processed"], 0)
+        cd_file.unlink()
+
+        # 2. Worker drains newest topic FIRST, respects hourly cap=2, and NEVER calls search
+        fetched: list[str] = []
+
+        def fake_fetch(vid: str, english_only: bool = True, timeout: float = 5.0):
+            fetched.append(vid)
+            return ([{"text": f"8086 stack and 8051 timers in {vid}", "start": 0.0, "duration": 20.0}], "en")
+
+        with patch("ytsift.fetch.search_with_invidious") as mock_inv, patch(
+            "ytsift.fetch.search_with_ytdlp"
+        ) as mock_ytdlp, patch("ytsift.fetch.fetch_transcript_api", side_effect=fake_fetch):
+            s_cap = run_worker(
+                gap_min=0.0,
+                gap_max=0.0,
+                max_per_hour=2,
+                once=True,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                hourly_file=hourly_file,
+            )
+            mock_inv.assert_not_called()
+            mock_ytdlp.assert_not_called()
+
+        # Both items from newer "8086 stack" drained first; hourly cap stopped before "8051 timers"
+        self.assertEqual(fetched, ["new_1", "new_2"])
+        self.assertEqual(s_cap["stop_reason"], "hourly_cap")
+        self.assertEqual(s_cap["resolved"], 2)
+        self.assertEqual([q["query"] for q in list_pending_queries(db_path=self.db_path)], ["8051 timers"])
+
+    def test_list_resume_and_remove_individual_pending_queries(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from ytsift.cache import list_pending_queries, save_query_candidates_state
+        from ytsift.cli import main as cli_main
+
+        save_query_candidates_state(
+            "8051 old timers",
+            done_videos=[],
+            pending_videos=[{"id": "p_old1", "title": "8051 Timers", "description": "", "channel": "C1", "duration": 300, "views": 10000, "upload_date": 1730000000}],
+            requested_at=1000.0,
+            db_path=self.db_path,
+        )
+        save_query_candidates_state(
+            "8051 old interrupts",
+            done_videos=[],
+            pending_videos=[{"id": "p_old2", "title": "8051 Interrupts", "description": "", "channel": "C2", "duration": 300, "views": 10000, "upload_date": 1730000000}],
+            requested_at=2000.0,
+            db_path=self.db_path,
+        )
+        save_query_candidates_state(
+            "8086 stack ops",
+            done_videos=[],
+            pending_videos=[{"id": "p_new1", "title": "8086 Stack", "description": "", "channel": "C3", "duration": 300, "views": 30000, "upload_date": 1750000000}],
+            requested_at=3000.0,
+            db_path=self.db_path,
+        )
+
+        # List shows newest first: 1="8086 stack ops", 2="8051 old interrupts", 3="8051 old timers"
+        prev_db_env = os.environ.get("YTSIFT_DB_PATH")
+        os.environ["YTSIFT_DB_PATH"] = self.db_path
+        try:
+            buf_list = io.StringIO()
+            with redirect_stdout(buf_list):
+                self.assertEqual(cli_main(["--list-pending", "--json", "-q"]), 0)
+            listed = [x["query"] for x in json.loads(buf_list.getvalue())["pending_queries"]]
+            self.assertEqual(listed, ["8086 stack ops", "8051 old interrupts", "8051 old timers"])
+
+            # Remove by 1-based index (2 -> "8051 old interrupts") AND by exact name ("8051 old timers")
+            buf_rm = io.StringIO()
+            with redirect_stdout(buf_rm):
+                self.assertEqual(
+                    cli_main(["--remove-pending", "2", "--remove-pending", "8051 old timers", "--json", "-q"]),
+                    0,
+                )
+            rem = [x["query"] for x in json.loads(buf_rm.getvalue())["remaining_pending_queries"]]
+            self.assertEqual(rem, ["8086 stack ops"])
+        finally:
+            if prev_db_env is None:
+                os.environ.pop("YTSIFT_DB_PATH", None)
+            else:
+                os.environ["YTSIFT_DB_PATH"] = prev_db_env
+
+        self.assertEqual([x["query"] for x in list_pending_queries(db_path=self.db_path)], ["8086 stack ops"])
+
+    def test_hindi_devanagari_tokenizing_ranking_and_late_sampling(self) -> None:
+        from ytsift.cache import get_transcript_samples
+        from ytsift.rank import build_fts5_or_query, query_tokens
+
+        # 1. Devanagari words keep matras intact (no splitting into broken single consonants) and drop Hindi stopwords
+        toks = query_tokens("8086 माइक्रोप्रोसेसर में स्टैक पुश और पॉप")
+        self.assertEqual(toks, ["8086", "माइक्रोप्रोसेसर", "स्टैक", "पुश", "पॉप"])
+        fts_q = build_fts5_or_query("8086 स्टैक पुश पॉप")
+        self.assertIn('"स्टैक"', fts_q)
+        self.assertIn('"पुश"', fts_q)
+
+        # 2. Hindi Devanagari transcript ranks properly with `--all-langs` (`lang=None`) & Hindi-script phrasing
+        hi_snips = []
+        for sec in range(0, 900, 15):
+            if sec < 720:
+                txt = f"8086 माइक्रोप्रोसेसर में स्टैक सेगमेंट पुश और पॉप इंस्ट्रक्शन उदाहरण {sec}"
+            else:
+                txt = f"चैनल को सब्सक्राइब करें और अमेजन लिंक देखें {sec}"
+            hi_snips.append({"text": txt, "start": float(sec), "duration": 15.0})
+
+        hi_vid = {
+            "id": "hi_8086_stack",
+            "title": "8086 Stack Push Pop in Hindi",
+            "channel": "Hindi Eng Channel",
+            "views": 60000,
+            "upload_date": 1750000000,
+        }
+        hi_other = {
+            "id": "hi_other_topic",
+            "title": "Database Normalization in Hindi",
+            "channel": "Hindi DB Channel",
+            "views": 90000,
+            "upload_date": 1750000000,
+        }
+        other_snips = [
+            {"text": f"डेटाबेस नॉर्मलाइजेशन और प्राइमरी की उदाहरण {sec}", "start": float(sec), "duration": 15.0}
+            for sec in range(0, 900, 15)
+        ]
+        engine.save_cached_transcript(hi_vid, hi_snips, lang="hi", db_path=self.db_path)
+        engine.index_transcript_chunks("hi_8086_stack", hi_snips, lang="hi", db_path=self.db_path)
+        engine.save_cached_transcript(hi_other, other_snips, lang="hi", db_path=self.db_path)
+        engine.index_transcript_chunks("hi_other_topic", other_snips, lang="hi", db_path=self.db_path)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious",
+            return_value=[dict(hi_vid, description="", duration=900), dict(hi_other, description="", duration=900)],
+        ):
+            res = engine.search_and_rank(
+                query="8086 stack push pop",
+                queries=["8086 स्टैक पुश पॉप"],
+                lang=None,  # --all-langs
+                top_k=3,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+        self.assertEqual(len(res["results"]), 1)
+        self.assertEqual(res["results"][0]["video_id"], "hi_8086_stack")
+        self.assertEqual(res["results"][0]["lang"], "hi")
+        self.assertGreater(res["results"][0]["bm25_score"], 0.0)
+
+        # Late sample on Devanagari lecture lands on teaching portion, not subscribe outro
+        samples = get_transcript_samples(
+            "hi_8086_stack",
+            db_path=self.db_path,
+            query="8086 स्टैक पुश पॉप",
+            title=hi_vid["title"],
+        )
+        self.assertEqual([s["position"] for s in samples], ["early", "middle", "late"])
+        self.assertIn("स्टैक", samples[2]["text"])
+        self.assertNotIn("सब्सक्राइब", samples[2]["text"])
+
+    def test_trusted_short_topic_and_start_default_links(self) -> None:
+        from ytsift.rank import short_topic_query
+        from ytsift.trusted import add_trusted_channel
+
+        self.assertEqual(
+            short_topic_query("8086 stack operations push pop instructions tutorial explained"),
+            "8086 stack push",
+        )
+
+        add_trusted_channel("Systems Chalkboard", trusted_file=self.trusted_path)
+        seen_queries: list[str] = []
+
+        # Video whose best BM25 hit is near the end (t=540s of 600s)
+        snips = [
+            {"text": f"introductory lecture line {i}", "start": float(i * 20), "duration": 20.0}
+            for i in range(27)
+        ] + [
+            {"text": "8086 stack operations push pop instructions summary", "start": 540.0, "duration": 20.0},
+            {"text": "8086 stack pointer SP SS wrap up", "start": 560.0, "duration": 20.0},
+        ]
+        vid = {
+            "id": "late_hit_vid",
+            "title": "8086 Push Pop Lecture",
+            "description": "8086 stack push pop",
+            "channel": "Systems Chalkboard",
+            "duration": 600,
+            "views": 40000,
+            "upload_date": 1750000000,
+        }
+        engine.save_cached_transcript(vid, snips, lang="en", db_path=self.db_path)
+        engine.index_transcript_chunks("late_hit_vid", snips, lang="en", db_path=self.db_path)
+
+        def capture_search(q: str, max_results: int = 12):
+            seen_queries.append(q)
+            return [dict(vid)]
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", side_effect=capture_search
+        ):
+            res = engine.search_and_rank(
+                query="8086 stack operations push pop instructions tutorial explained",
+                top_k=3,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+
+        # Trusted search used concise short topic, NOT the full 8-word verbose query
+        self.assertIn("8086 stack push Systems Chalkboard", seen_queries)
+        self.assertNotIn("8086 stack operations push pop instructions tutorial explained Systems Chalkboard", seen_queries)
+
+        # Main link defaults to start of video; matched moment is listed separately
+        r0 = res["results"][0]
+        self.assertEqual(r0["url"], "https://www.youtube.com/watch?v=late_hit_vid")
+        self.assertGreaterEqual(r0["matched_moment_sec"], 360)
+        self.assertEqual(r0["matched_moment_url"], f"https://www.youtube.com/watch?v=late_hit_vid&t={r0['matched_moment_sec']}s")
+        self.assertIn(":", r0["matched_moment_timestamp"])
+
+    def test_queue_only_saves_pending_without_fetching_and_cli_exit_zero(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from ytsift.cache import list_pending_queries
+        from ytsift.cli import main as cli_main
+
+        cands = [
+            {
+                "id": f"qo_v{i}",
+                "title": f"8086 Architecture BIU EU Part {i}",
+                "description": "",
+                "channel": "SysProf",
+                "duration": 600,
+                "views": 30000 + i * 1000,
+                "upload_date": 1750000000,
+            }
+            for i in range(4)
+        ]
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+            "ytsift.engine.search_with_invidious", return_value=[dict(c) for c in cands]
+        ), patch("ytsift.fetch.fetch_transcript_api") as mock_fetch:
+            res = engine.search_and_rank(
+                query="8086 architecture BIU EU",
+                queries=["8086 memory segmentation"],
+                queue_only=True,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+            mock_fetch.assert_not_called()
+
+        self.assertTrue(res["queue_only"])
+        self.assertTrue(res["provisional"])
+        self.assertEqual(res["ranking_status"], "provisional")
+        self.assertEqual(res["pending_count"], 4)
+        self.assertEqual(res["results"], [])
+
+        pending = list_pending_queries(db_path=self.db_path)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["pending_count"], 4)
+        self.assertEqual(pending[0]["queries"], ["8086 architecture BIU EU", "8086 memory segmentation"])
+
+        # CLI `--queue-only --json -q` exits 0 even with 0 cached results
+        prev_db_env = os.environ.get("YTSIFT_DB_PATH")
+        os.environ["YTSIFT_DB_PATH"] = self.db_path
+        try:
+            buf = io.StringIO()
+            with patch("ytsift.engine.check_invidious_is_up", return_value=True), patch(
+                "ytsift.engine.search_with_invidious", return_value=[dict(c) for c in cands]
+            ), patch("ytsift.fetch.fetch_transcript_api") as mock_fetch_cli:
+                with redirect_stdout(buf):
+                    rc = cli_main(["8086 architecture BIU EU", "--queue-only", "--json", "-q"])
+                mock_fetch_cli.assert_not_called()
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(buf.getvalue())["queue_only"])
+        finally:
+            if prev_db_env is None:
+                os.environ.pop("YTSIFT_DB_PATH", None)
+            else:
+                os.environ["YTSIFT_DB_PATH"] = prev_db_env
+
+        # SKILL.md recommends --queue-only for multi-topic syllabus requests
+        skill_l = (Path(__file__).resolve().parent.parent / "SKILL.md").read_text(encoding="utf-8").lower()
+        self.assertIn("--queue-only", skill_l)
+        self.assertIn("multi-topic syllabus", skill_l)
+
+    def test_worker_does_not_hold_lock_during_long_gap(self) -> None:
+        import fcntl
+        from ytsift.cache import save_query_candidates_state
+        from ytsift.worker import run_worker_async
+
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        cd_file = Path(self._tmp.name) / ".block_until"
+        hourly_file = Path(self._tmp.name) / ".worker_hourly.json"
+
+        # Seed a recent live fetch timestamp so the worker must wait ~20s
+        record_live_fetch_timestamp(pacing_file=pacing_file)
+        save_query_candidates_state(
+            "8086 interrupts",
+            done_videos=[],
+            pending_videos=[
+                {"id": "w_vid1", "title": "8086 Interrupts", "description": "", "channel": "C1", "duration": 300, "views": 20000, "upload_date": 1750000000}
+            ],
+            db_path=self.db_path,
+        )
+
+        worker_sleeping = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def spy_sleep(sec: float) -> None:
+            if sec >= 10.0:
+                worker_sleeping.set()
+            await real_sleep(sec)
+
+        def is_lock_held() -> bool:
+            if not lock_file.exists():
+                return False
+            with open(lock_file, "a+", encoding="utf-8") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+
+        async def scenario() -> tuple[bool, str]:
+            with patch("ytsift.fetch.asyncio.sleep", side_effect=spy_sleep), patch(
+                "ytsift.fetch.fetch_transcript_api",
+                return_value=([{"text": "interactive 8086 fetch succeeded", "start": 0.0, "duration": 10.0}], "en"),
+            ):
+                worker_task = asyncio.create_task(
+                    run_worker_async(
+                        gap_min=20.0,
+                        gap_max=20.0,
+                        max_per_hour=30,
+                        once=True,
+                        db_path=self.db_path,
+                        quiet=True,
+                        pacing_file=pacing_file,
+                        live_lock_file=lock_file,
+                        cooldown_file=cd_file,
+                        hourly_file=hourly_file,
+                    )
+                )
+                await asyncio.wait_for(worker_sleeping.wait(), timeout=2.0)
+
+                # Lock MUST NOT be held while the worker sleeps out its 20s gap
+                held_during_wait = is_lock_held()
+
+                # Interactive search with shorter gap runs immediately without waiting on the worker!
+                sem = asyncio.Semaphore(1)
+                interactive_res = await asyncio.wait_for(
+                    fetch_one(
+                        {"id": "interactive_v1", "title": "Interactive 8086", "views": 15000, "upload_date": 1750000000},
+                        sem,
+                        db_path=self.db_path,
+                        quiet=True,
+                        fetch_gap_min=0.0,
+                        fetch_gap_max=0.0,
+                        pacing_file=pacing_file,
+                        live_lock_file=lock_file,
+                        cooldown_file=cd_file,
+                    ),
+                    timeout=1.5,
+                )
+
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except asyncio.CancelledError:
+                    pass
+                return held_during_wait, str(interactive_res.get("fetch_status"))
+
+        held_during_wait, interactive_status = asyncio.run(scenario())
+        self.assertFalse(held_during_wait)
+        self.assertEqual(interactive_status, "fetched")
+        self.assertFalse(is_lock_held())
+
+    def test_cache_only_no_network_no_queue_changes_and_preserves_channel_duration(self) -> None:
+        from ytsift.cache import list_pending_queries, save_query_candidates_state
+
+        # Seed a cached video WITHOUT explicit `duration` -> must estimate & save duration from transcript!
+        snips = [
+            {"text": f"circular queue front rear pointer modulo arithmetic at {i * 30}s", "start": float(i * 30), "duration": 30.0}
+            for i in range(12)
+        ]
+        vid = {
+            "id": "co_vid1",
+            "title": "Circular Queue Explained",
+            "channel": "DS Academy",
+            "views": 42000,
+            "upload_date": 1750000000,
+        }
+        engine.save_cached_transcript(vid, snips, lang="en", db_path=self.db_path)
+        engine.index_transcript_chunks("co_vid1", snips, lang="en", db_path=self.db_path)
+
+        # Seed an existing pending query to verify --cache-only does NOT modify pending_fetches
+        save_query_candidates_state(
+            "existing pending topic",
+            done_videos=[],
+            pending_videos=[{"id": "p_keep", "title": "Keep Me", "description": "", "channel": "C", "duration": 100, "views": 5000, "upload_date": 1750000000}],
+            db_path=self.db_path,
+        )
+
+        with patch("ytsift.engine.check_invidious_is_up") as mock_up, patch(
+            "ytsift.engine.search_with_invidious"
+        ) as mock_inv, patch("ytsift.engine.search_with_ytdlp") as mock_ytdlp, patch(
+            "ytsift.fetch.fetch_transcript_api"
+        ) as mock_fetch:
+            res = engine.search_and_rank(
+                query="circular queue",
+                cache_only=True,
+                top_k=5,
+                db_path=self.db_path,
+                quiet=True,
+                trusted_file=self.trusted_path,
+            )
+            mock_up.assert_not_called()
+            mock_inv.assert_not_called()
+            mock_ytdlp.assert_not_called()
+            mock_fetch.assert_not_called()
+
+        self.assertTrue(res["cache_only"])
+        self.assertEqual(res["search_source"], "cache_only")
+        self.assertEqual(len(res["results"]), 1)
+        r0 = res["results"][0]
+        self.assertEqual(r0["video_id"], "co_vid1")
+        self.assertEqual(r0["channel"], "DS Academy")
+        self.assertEqual(r0["duration_sec"], 360)  # Estimated & saved from 12 * 30s snippets!
+
+        # Existing pending queue is untouched
+        pending = list_pending_queries(db_path=self.db_path)
+        self.assertEqual([p["query"] for p in pending], ["existing pending topic"])
+
+        # SKILL.md documents --cache-only and clarifies --global-cache still searches live
+        skill_l = (Path(__file__).resolve().parent.parent / "SKILL.md").read_text(encoding="utf-8").lower()
+        self.assertIn("--cache-only", skill_l)
+        self.assertIn("still runs live search", skill_l)
+
+    def test_weak_generic_matches_filtered_including_trusted_and_empty_returns_nothing(self) -> None:
+        from ytsift.cache import find_cached_trusted_videos
+        from ytsift.rank import build_fts5_or_query
+        from ytsift.trusted import add_trusted_channel
+
+        add_trusted_channel("Systems Chalkboard", trusted_file=self.trusted_path)
+
+        # Unrelated video from a TRUSTED channel that repeats generic words "data" and "structure"
+        weak_vid = {
+            "id": "weak_data_vid",
+            "title": "8086 Data Segment Structure Overview",
+            "channel": "Systems Chalkboard",
+            "duration": 600,
+            "views": 500_000,
+            "upload_date": 1750000000,
+        }
+        weak_snips = [
+            {"text": f"the data segment structure holds data bytes in memory structure {i}", "start": float(i * 20), "duration": 20.0}
+            for i in range(10)
+        ]
+        engine.save_cached_transcript(weak_vid, weak_snips, lang="en", db_path=self.db_path)
+        engine.index_transcript_chunks("weak_data_vid", weak_snips, lang="en", db_path=self.db_path)
+
+        # 1. Trusted cache lookup rejects weak generic-word-only hit
+        trusted_hits = find_cached_trusted_videos(
+            build_fts5_or_query("linked list data structures"),
+            ["Systems Chalkboard"],
+            lang="en",
+            db_path=self.db_path,
+            query="linked list data structures",
+        )
+        self.assertEqual(trusted_hits, [])
+
+        # 2. Full --cache-only search returns NOTHING when only generic words match
+        res_empty = engine.search_and_rank(
+            query="linked list data structures",
+            cache_only=True,
+            top_k=5,
+            db_path=self.db_path,
+            quiet=True,
+            trusted_file=self.trusted_path,
+        )
+        self.assertEqual(res_empty["results"], [])
+
+    def test_hindi_transcripts_match_english_and_hindi_script_topics(self) -> None:
+        # Simulate cached Hindi lectures like 4mKKolshFD0 (Circular Queue) and PE9wrQzTIuI (Linked List)
+        q_vid = {
+            "id": "hi_circ_q",
+            "title": "L78. Circular Queue",
+            "channel": "Shradha Khapra",
+            "duration": 1113,
+            "views": 244052,
+            "upload_date": 1766846060,
+        }
+        q_snips = [
+            {"text": f"आज हम सर्कुलर क्यू और एरे में पुश पॉप ऑपरेशन समझेंगे क्यू का कॉन्सेप्ट {i}", "start": float(i * 20), "duration": 20.0}
+            for i in range(12)
+        ]
+        ll_vid = {
+            "id": "hi_ll_one",
+            "title": "Linked List in One Shot | Singly, Doubly & Circular | With Examples",
+            "channel": "Gate Smashers",
+            "duration": 3332,
+            "views": 26584,
+            "upload_date": 1797345273,
+        }
+        ll_snips = [
+            {"text": f"लिंक लिस्ट के अंदर सिंगल लिंक लिस्ट डबल लिंक लिस्ट सर्कुलर लिंक लिस्ट इंसर्शन डिलीशन {i}", "start": float(i * 20), "duration": 20.0}
+            for i in range(12)
+        ]
+        noise_vid = {
+            "id": "en_noise",
+            "title": "Database Data Structure Overview",
+            "channel": "NoiseCh",
+            "duration": 500,
+            "views": 900000,
+            "upload_date": 1760000000,
+        }
+        noise_snips = [
+            {"text": f"data structure concepts and database storage structure {i}", "start": float(i * 20), "duration": 20.0}
+            for i in range(8)
+        ]
+
+        for v, sn, lg in [(q_vid, q_snips, "hi"), (ll_vid, ll_snips, "hi"), (noise_vid, noise_snips, "en")]:
+            engine.save_cached_transcript(v, sn, lang=lg, db_path=self.db_path)
+            engine.index_transcript_chunks(v["id"], sn, lang=lg, db_path=self.db_path)
+
+        # 1. Pure English query "circular queue" matches Hindi Devanagari transcript `hi_circ_q`
+        r_q = engine.search_and_rank(
+            query="circular queue",
+            cache_only=True,
+            lang=None,
+            top_k=5,
+            db_path=self.db_path,
+            quiet=True,
+            trusted_file=self.trusted_path,
+        )
+        self.assertIn("hi_circ_q", [r["video_id"] for r in r_q["results"]])
+        self.assertNotIn("en_noise", [r["video_id"] for r in r_q["results"]])
+
+        # 2. Pure English query "linked list data structures" matches Hindi `लिंक लिस्ट` (`hi_ll_one`) and rejects `en_noise`
+        r_ll = engine.search_and_rank(
+            query="linked list data structures",
+            cache_only=True,
+            lang=None,
+            top_k=5,
+            db_path=self.db_path,
+            quiet=True,
+            trusted_file=self.trusted_path,
+        )
+        self.assertEqual([r["video_id"] for r in r_ll["results"]], ["hi_ll_one"])
+        self.assertEqual(r_ll["results"][0]["channel"], "Gate Smashers")
+        self.assertEqual(r_ll["results"][0]["duration_sec"], 3332)
+
+        # 3. Hindi-script query "स्टैक क्यू लिंक्ड लिस्ट" matches BOTH Hindi videos without relevance filter dropping them
+        r_hi = engine.search_and_rank(
+            query="स्टैक क्यू लिंक्ड लिस्ट",
+            cache_only=True,
+            lang=None,
+            top_k=5,
+            db_path=self.db_path,
+            quiet=True,
+            trusted_file=self.trusted_path,
+        )
+        hi_ids = {r["video_id"] for r in r_hi["results"]}
+        self.assertTrue({"hi_circ_q", "hi_ll_one"}.issubset(hi_ids))
+        self.assertNotIn("en_noise", hi_ids)
+
+    def test_cooldown_query_saved_as_needs_search_and_resolved_by_resume_or_worker(self) -> None:
+        import fcntl
+        from ytsift.cache import list_pending_queries
+        from ytsift.fetch import set_cooldown
+        from ytsift.worker import run_worker
+
+        cd_file = Path(self._tmp.name) / ".block_until"
+        pacing_file = Path(self._tmp.name) / ".last_fetch_ts"
+        lock_file = Path(self._tmp.name) / ".live_fetch.lock"
+        hourly_file = Path(self._tmp.name) / ".worker_hourly.json"
+
+        def is_lock_held() -> bool:
+            if not lock_file.exists():
+                return False
+            with open(lock_file, "a+", encoding="utf-8") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                    return False
+                except BlockingIOError:
+                    return True
+
+        # 1. During active cooldown with Invidious offline, new query MUST be saved as needs_search (NOT pending_count: 0)
+        set_cooldown(900.0, cooldown_file=cd_file)
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_ytdlp, patch("ytsift.fetch.fetch_transcript_api") as mock_fetch:
+            res = engine.search_and_rank(
+                query="8086 interrupts",
+                queries=["8086 IVT ISR"],
+                db_path=self.db_path,
+                quiet=True,
+                cooldown_file=cd_file,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                trusted_file=self.trusted_path,
+            )
+            mock_ytdlp.assert_not_called()
+            mock_fetch.assert_not_called()
+
+        self.assertTrue(res["needs_search"])
+        self.assertEqual(res["pending_count"], 1)
+        self.assertTrue(res["provisional"])
+        self.assertEqual(res["ranking_status"], "provisional")
+
+        pending = list_pending_queries(db_path=self.db_path)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["query"], "8086 interrupts")
+        self.assertTrue(pending[0]["needs_search"])
+        self.assertEqual(pending[0]["queries"], ["8086 interrupts", "8086 IVT ISR"])
+
+        # 2. --cache-only MUST NOT save needs_search or alter pending_fetches
+        res_co = engine.search_and_rank(
+            query="brand new cache only topic",
+            queries=["cache only phrasing 2"],
+            cache_only=True,
+            db_path=self.db_path,
+            quiet=True,
+            cooldown_file=cd_file,
+            trusted_file=self.trusted_path,
+        )
+        self.assertFalse(res_co["needs_search"])
+        self.assertEqual([p["query"] for p in list_pending_queries(db_path=self.db_path)], ["8086 interrupts"])
+
+        # 3. Clear cooldown -> --resume runs deferred search under shared lock with ALL saved phrasings, fetches candidates, clears needs_search
+        cd_file.unlink(missing_ok=True)
+        seen_resume_queries: list[str] = []
+        resume_lock_held: list[bool] = []
+
+        def fake_resume_search(q: str, max_results: int = 12):
+            seen_resume_queries.append(q)
+            resume_lock_held.append(is_lock_held())
+            return [
+                {
+                    "id": "ns_v1",
+                    "title": "8086 Interrupts IVT ISR Explained",
+                    "description": "8086 interrupt vector table",
+                    "channel": "SysProf",
+                    "duration": 600,
+                    "views": 35000,
+                    "upload_date": 1750000000,
+                }
+            ]
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp", side_effect=fake_resume_search
+        ), patch(
+            "ytsift.fetch.fetch_transcript_api",
+            return_value=(
+                [{"text": "8086 interrupts IVT ISR vector table explanation", "start": 0.0, "duration": 20.0}],
+                "en",
+            ),
+        ):
+            res_resumed = engine.search_and_rank(
+                query="",
+                resume=True,
+                db_path=self.db_path,
+                quiet=True,
+                fetch_gap_min=0.0,
+                fetch_gap_max=0.0,
+                cooldown_file=cd_file,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                trusted_file=self.trusted_path,
+            )
+
+        self.assertEqual(seen_resume_queries, ["8086 interrupts", "8086 IVT ISR"])
+        self.assertTrue(all(resume_lock_held))
+        self.assertFalse(is_lock_held())
+        self.assertFalse(res_resumed["needs_search"])
+        self.assertFalse(res_resumed["provisional"])
+        self.assertEqual(res_resumed["pending_count"], 0)
+        self.assertEqual([r["video_id"] for r in res_resumed["results"]], ["ns_v1"])
+        self.assertEqual(list_pending_queries(db_path=self.db_path), [])
+
+        # 4. Worker resolves user-saved needs_search after cooldown using shared lock & pacing, and never invents queries
+        set_cooldown(900.0, cooldown_file=cd_file)
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_ytdlp_q:
+            res_q2 = engine.search_and_rank(
+                query="8086 DMA controller",
+                queries=["8257 DMA 8086"],
+                queue_only=True,
+                db_path=self.db_path,
+                quiet=True,
+                cooldown_file=cd_file,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                trusted_file=self.trusted_path,
+            )
+            mock_ytdlp_q.assert_not_called()
+        self.assertTrue(res_q2["needs_search"])
+        self.assertEqual(res_q2["pending_count"], 1)
+
+        # While cooldown is active, worker does nothing and never searches
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_w_cd:
+            w_cd = run_worker(
+                gap_min=0.0,
+                gap_max=0.0,
+                max_per_hour=30,
+                once=True,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                hourly_file=hourly_file,
+            )
+            mock_w_cd.assert_not_called()
+        self.assertEqual(w_cd["stop_reason"], "cooldown")
+
+        # After cooldown clears, worker resolves the user-saved needs_search under .live_fetch.lock, then drains candidate
+        cd_file.unlink(missing_ok=True)
+        seen_worker_queries: list[str] = []
+        lock_held_during_search: list[bool] = []
+
+        def fake_worker_search(q: str, max_results: int = 12):
+            seen_worker_queries.append(q)
+            lock_held_during_search.append(is_lock_held())
+            return [
+                {
+                    "id": "ns_w1",
+                    "title": "8086 DMA Controller 8257",
+                    "description": "DMA HOLD HLDA",
+                    "channel": "SysProf",
+                    "duration": 500,
+                    "views": 25000,
+                    "upload_date": 1750000000,
+                }
+            ]
+
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp", side_effect=fake_worker_search
+        ), patch(
+            "ytsift.fetch.fetch_transcript_api",
+            return_value=(
+                [{"text": "8086 DMA controller 8257 HOLD HLDA transfer", "start": 0.0, "duration": 20.0}],
+                "en",
+            ),
+        ):
+            w_res = run_worker(
+                gap_min=0.0,
+                gap_max=0.0,
+                max_per_hour=30,
+                once=True,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                hourly_file=hourly_file,
+            )
+
+        self.assertEqual(seen_worker_queries, ["8086 DMA controller", "8257 DMA 8086"])
+        self.assertTrue(all(lock_held_during_search))
+        self.assertFalse(is_lock_held())
+        self.assertEqual(w_res["processed"], 2)  # 1 deferred needs_search + 1 fetched candidate
+        self.assertEqual(w_res["resolved"], 2)
+        self.assertEqual(w_res["stop_reason"], "empty")
+        self.assertEqual(list_pending_queries(db_path=self.db_path), [])
+
+        # With an empty queue, worker NEVER invents queries
+        with patch("ytsift.engine.check_invidious_is_up", return_value=False), patch(
+            "ytsift.engine.search_with_ytdlp"
+        ) as mock_invent:
+            w_empty = run_worker(
+                gap_min=0.0,
+                gap_max=0.0,
+                max_per_hour=30,
+                once=True,
+                db_path=self.db_path,
+                quiet=True,
+                pacing_file=pacing_file,
+                live_lock_file=lock_file,
+                cooldown_file=cd_file,
+                hourly_file=hourly_file,
+            )
+            mock_invent.assert_not_called()
+        self.assertEqual(w_empty["stop_reason"], "empty")
+
+        # 5. SKILL.md states url starts at beginning and matched_moment_url points to the match
+        skill_text = (Path(__file__).resolve().parent.parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("matched_moment_url", skill_text)
+        self.assertIn("starts at the beginning", skill_text.lower())
 
 
 if __name__ == "__main__":

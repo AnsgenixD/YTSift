@@ -87,9 +87,14 @@ ytsift "8086 microprocessor architecture BIU EU segmentation" -n 3 --json -q
 | `--sample-sec` | `60` | Duration (seconds) of each `early`, `middle`, and `late` transcript sample |
 | `--trust-channel` / `--trusted-file` | `~/.config/ytsift/trusted_channels.json` | Include relevant videos from trusted channels alongside newly discovered ones (`--add-trusted`, `--remove-trusted`, `--list-trusted`) |
 | `--fetch-all` | `False` | Fetch captions for all eligible candidates up to `-m` (default `12`) instead of capping live fetches at `max(top_k + 2, 5)` (`7`) |
-| `--resume` | `False` | Resume one saved pending query from SQLite after cooldown without re-searching YouTube |
-| `--list-pending` | `False` | List every saved query that still has pending candidates (`--json` supported) |
+| `--queue-only` | `False` | Search and save eligible candidates as pending without fetching any transcripts (for multi-topic syllabus queueing) |
+| `--cache-only` | `False` | Rank only already-cached local SQLite transcripts — zero searches, zero fetches, zero queue changes |
+| `--topic` | auto | Short topic name used when searching trusted channels (auto-derived if omitted) |
+| `--resume` | `False` | Resume one saved pending query (by name, 1-based index, or newest) without re-searching YouTube |
+| `--list-pending` | `False` | List every saved query with pending candidates, newest/current first (`--json` supported) |
+| `--remove-pending` | `[]` | Remove an individual pending query by exact name or 1-based index (keeps cached transcripts) |
 | `--resume-all` | `False` | Resume every saved pending query sequentially, stopping immediately if cooldown trips |
+| `ytsift worker` | — | Slowly drain `pending_fetches` sharing lock & cooldown (`--gap-min 15 --gap-max 30 --max-per-hour 30 --once`, never initiates searches) |
 | `--fetch-gap-min` | `5.0` | Minimum uncapped gap (seconds) between consecutive live caption fetches |
 | `--fetch-gap-max` | `10.0` | Maximum uncapped gap (seconds) between consecutive live caption fetches |
 | `--json` | `False` | Emit structured JSON to `stdout` for AI agents / shell pipes |
@@ -101,7 +106,7 @@ ytsift "8086 microprocessor architecture BIU EU segmentation" -n 3 --json -q
 | `--timeout` | `6.0` | Per-video transcript fetch timeout in seconds |
 | `--rrf` | `False` | Merge BM25 and metadata rankings via Reciprocal Rank Fusion ($k=60$) |
 | `--rerank` | `False` | Run Stage-2 Cross-Encoder (`ms-marco-MiniLM-L6-v2`) over top candidates |
-| `--global-cache` | `False` | Search across all previously cached videos in SQLite, not just current search hits |
+| `--global-cache` | `False` | Still runs live search/fetching while widening ranking to include older cached videos in SQLite (use `--cache-only` for pure local lookup) |
 | `--all-langs` | `False` | Include non-English transcripts in FTS5 matching and bypass `non_english_skips` |
 | `--log-path` | `~/.cache/ytsift/events.jsonl` | Override structured JSONL event log path (`time`, `video_id`, `step`, `status`, `error`) |
 

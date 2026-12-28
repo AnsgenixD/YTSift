@@ -14,9 +14,15 @@ import os
 import sys
 
 from . import __version__
-from .engine import DB_PATH, list_pending_queries, resume_all_pending, search_and_rank
+from .engine import DB_PATH, list_pending_queries, remove_pending_query, resume_all_pending, search_and_rank
 from .fetch import DEFAULT_FETCH_GAP_MAX, DEFAULT_FETCH_GAP_MIN
 from .trusted import add_trusted_channel, load_trusted_channels, remove_trusted_channel, resolve_trusted_path
+from .worker import (
+    DEFAULT_WORKER_GAP_MAX,
+    DEFAULT_WORKER_GAP_MIN,
+    DEFAULT_WORKER_MAX_PER_HOUR,
+    run_worker,
+)
 
 
 def _fmt_duration(seconds: int | float | None) -> str:
@@ -30,9 +36,10 @@ def _fmt_duration(seconds: int | float | None) -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ytsift",
-        description="Search YouTube, rank full transcripts with BM25 + traction, and return timestamped excerpts for humans & AI agents.",
+        description="Search YouTube, rank full transcripts with BM25 + traction, and return lesson links + 3x1-min teaching samples for humans & AI agents.",
+        epilog="Queue worker: run `ytsift worker --help` to slowly drain pending queries in the background.",
     )
-    p.add_argument("query", nargs="*", help="Study topic or search query (optional with -Q/--resume/--resume-all/--list-pending/--list-trusted)")
+    p.add_argument("query", nargs="*", help="Study topic or search query (or 1-based index with --resume)")
     p.add_argument(
         "-Q",
         "--query",
@@ -42,11 +49,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PHRASING",
         help="Additional search phrasing for the same topic (repeatable; duplicates merged before fetching)",
     )
+    p.add_argument("--topic", default=None, metavar="NAME", help="Short topic name used when searching trusted channels (auto-derived if omitted)")
     p.add_argument("-n", "--top-k", type=int, default=5, help="Number of ranked results to return (default: 5)")
     p.add_argument("-m", "--max-results", type=int, default=12, help="Candidate videos per search phrasing (default: 12)")
     p.add_argument("--fetch-all", action="store_true", help="Fetch captions for all eligible candidates instead of capping at top-k + 2")
-    p.add_argument("--resume", action="store_true", help="Resume one saved pending query after cooldown without re-searching YouTube")
-    p.add_argument("--list-pending", action="store_true", help="List every saved query that still has pending candidates")
+    p.add_argument("--queue-only", action="store_true", help="Search and save eligible candidates as pending without fetching any transcripts")
+    p.add_argument("--cache-only", action="store_true", help="Rank only already-cached local transcripts (no searches, no fetches, no queue changes)")
+    p.add_argument("--resume", action="store_true", help="Resume one saved pending query (by name, 1-based index, or newest if omitted)")
+    p.add_argument("--list-pending", action="store_true", help="List every saved query that still has pending candidates (newest first)")
+    p.add_argument("--remove-pending", action="append", default=[], metavar="QUERY_OR_INDEX", help="Remove an individual pending query by exact name or 1-based --list-pending index (repeatable)")
     p.add_argument("--resume-all", action="store_true", help="Resume every saved pending query sequentially, stopping if cooldown trips")
     p.add_argument("--trust-channel", action="append", default=[], metavar="NAME", help="Include relevant videos from this trusted channel for this run (repeatable)")
     p.add_argument("--trusted-file", default=None, metavar="PATH", help="Override trusted-channels config file (default: ~/.config/ytsift/trusted_channels.json)")
@@ -100,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rrf", action="store_true", help="Use Reciprocal Rank Fusion instead of reference-scale blend (Pipeline B)")
     p.add_argument("--moments", type=int, default=1, metavar="K", help="Max distinct timestamped moments per video (Pipeline E, default: 1)")
     p.add_argument("--rerank", action="store_true", help="Apply local Apple Silicon Cross-Encoder reranker on top hits (Pipeline D)")
-    p.add_argument("--global-cache", action="store_true", help="Search entire local SQLite cache instead of only current search candidates")
+    p.add_argument("--global-cache", action="store_true", help="Still searches/fetches live, but also ranks across older cached videos in SQLite (use --cache-only for pure offline local lookup)")
     p.add_argument("--all-langs", action="store_true", help="Include non-English transcripts in FTS5 search")
     p.add_argument("--log-path", default=None, metavar="PATH", help="Override structured JSONL event log path (default: ~/.cache/ytsift/events.jsonl)")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__} (db: {DB_PATH})")
@@ -111,7 +122,9 @@ def _print_human(payload: dict) -> None:
     results = payload.get("results") or []
     t = payload["timings_sec"]
     pending_cnt = payload.get("pending_count", 0)
-    if payload.get("provisional"):
+    if payload.get("needs_search"):
+        status_tag = " [PROVISIONAL: needs search — run `ytsift --resume` or `ytsift worker` after cooldown]"
+    elif payload.get("provisional"):
         status_tag = (
             f" [PROVISIONAL: {pending_cnt} pending — run `ytsift --resume` after cooldown]"
             if pending_cnt > 0
@@ -119,6 +132,20 @@ def _print_human(payload: dict) -> None:
         )
     else:
         status_tag = ""
+    if payload.get("queue_only"):
+        if payload.get("needs_search"):
+            print(
+                f"ytsift --queue-only: saved {payload['query']!r} as needs_search (cooldown active). "
+                f"Run `ytsift worker` or `ytsift --resume` after cooldown."
+            )
+            return
+        print(
+            f"ytsift --queue-only: queued {pending_cnt} pending candidate(s) for {payload['query']!r} "
+            f"({len(results)} cached hit(s) ready, source={payload['search_source']}). "
+            f"Run `ytsift worker` or `ytsift --resume` to fetch."
+        )
+        if not results:
+            return
     print(
         f"ytsift: {len(results)} result(s) for {payload['query']!r} "
         f"[source={payload['search_source']}, total={t['total']:.2f}s, rank={t['rank']*1000:.1f}ms]{status_tag}"
@@ -135,7 +162,9 @@ def _print_human(payload: dict) -> None:
         )
         print(f"   {r['url']}")
         if r.get("matched_snippet"):
-            print(f"   Match @ {r['start_sec']}s: {r['matched_snippet']}")
+            mm_ts = r.get("matched_moment_timestamp") or f"{r['start_sec']}s"
+            mm_url = r.get("matched_moment_url") or r["url"]
+            print(f"   Match @ {mm_ts} ({mm_url}): {r['matched_snippet']}")
         samples = r.get("samples") or []
         if samples:
             for smp in samples:
@@ -159,10 +188,16 @@ def _print_pending_queries(pending: list[dict]) -> None:
         lang_tag = item["lang"] if item["lang"] else "all"
         extra_n = max(0, len(item.get("queries") or []) - 1)
         extra_tag = f", +{extra_n} phrasing(s)" if extra_n else ""
-        print(
-            f"{idx}. {item['query']!r} — {item['pending_count']} pending / {item['done_count']} done "
-            f"(lang={lang_tag}{extra_tag}, updated={ts})"
-        )
+        if item.get("needs_search"):
+            print(
+                f"{idx}. {item['query']!r} — [needs search] "
+                f"(lang={lang_tag}{extra_tag}, updated={ts})"
+            )
+        else:
+            print(
+                f"{idx}. {item['query']!r} — {item['pending_count']} pending / {item['done_count']} done "
+                f"(lang={lang_tag}{extra_tag}, updated={ts})"
+            )
 
 
 def _print_resume_all_human(summary: dict) -> None:
@@ -185,9 +220,78 @@ def _print_resume_all_human(summary: dict) -> None:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+def build_worker_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ytsift worker",
+        description="Slowly drain saved pending queries one live fetch at a time, sharing lock/cooldown and never creating searches.",
+    )
+    p.add_argument("--gap-min", type=float, default=DEFAULT_WORKER_GAP_MIN, metavar="SEC", help="Minimum uncapped gap between live fetches (default: 15.0)")
+    p.add_argument("--gap-max", type=float, default=DEFAULT_WORKER_GAP_MAX, metavar="SEC", help="Maximum uncapped gap between live fetches (default: 30.0)")
+    p.add_argument("--max-per-hour", type=int, default=DEFAULT_WORKER_MAX_PER_HOUR, metavar="N", help="Max live YouTube fetches per rolling hour (0 = unlimited, default: 30)")
+    p.add_argument("--timeout", type=float, default=6.0, help="Per-video transcript fetch timeout in seconds (default: 6.0)")
+    p.add_argument("--poll-sec", type=float, default=10.0, metavar="SEC", help="Sleep interval when queue is empty or waiting on cooldown/cap (default: 10.0)")
+    p.add_argument("--once", action="store_true", help="Stop once the queue is empty, cooldown is active, or hourly cap is reached")
+    p.add_argument("--max-items", type=int, default=None, metavar="N", help="Stop after processing at most N pending items")
+    p.add_argument("--json", action="store_true", help="Output worker summary as JSON")
+    p.add_argument("-q", "--quiet", action="store_true", help="Silence stderr progress logs")
+    p.add_argument("--log-path", default=None, metavar="PATH", help="Override structured JSONL event log path")
+    return p
+
+
+def _run_worker_cli(argv: list[str]) -> int:
+    parser = build_worker_parser()
     args = parser.parse_args(argv)
+    eff_db = os.environ.get("YTSIFT_DB_PATH") or DB_PATH
+    gap_min = max(0.0, args.gap_min)
+    gap_max = max(gap_min, args.gap_max)
+    try:
+        summary = run_worker(
+            gap_min=gap_min,
+            gap_max=gap_max,
+            max_per_hour=max(0, args.max_per_hour),
+            fetch_timeout=max(1.0, args.timeout),
+            poll_sec=max(0.5, args.poll_sec),
+            once=args.once,
+            max_items=args.max_items,
+            db_path=eff_db,
+            quiet=args.quiet,
+            log_path=args.log_path,
+        )
+    except KeyboardInterrupt:
+        print("Worker interrupted. Resolved transcripts and remaining pending queries stay saved.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"ytsift worker error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        rem = summary.get("remaining_pending_queries") or []
+        print(
+            f"ytsift worker: processed={summary['processed']}, resolved={summary['resolved']}, "
+            f"live_fetches={summary['live_fetches']}, stop_reason={summary['stop_reason']}, "
+            f"remaining_queries={len(rem)}"
+        )
+    return 0
+
+
+def _resolve_pending_target(target: str, pending: list[dict]) -> str:
+    clean = target.strip()
+    if clean.isdigit():
+        idx = int(clean)
+        if 1 <= idx <= len(pending):
+            return pending[idx - 1]["query"]
+    return clean
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "worker":
+        return _run_worker_cli(raw_argv[1:])
+
+    parser = build_parser()
+    args = parser.parse_args(raw_argv)
     query = " ".join(args.query).strip()
 
     eff_db = os.environ.get("YTSIFT_DB_PATH") or DB_PATH
@@ -222,6 +326,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{idx}. {ch}")
         return 0
 
+    if args.remove_pending:
+        snapshot = list_pending_queries(db_path=eff_db)
+        removed_entries = []
+        for raw_target in args.remove_pending:
+            resolved_q = _resolve_pending_target(raw_target, snapshot)
+            deleted_rows = remove_pending_query(resolved_q, db_path=eff_db)
+            removed_entries.append({"target": raw_target, "query": resolved_q, "deleted_rows": deleted_rows})
+        remaining = list_pending_queries(db_path=eff_db)
+        if args.json:
+            print(json.dumps({"removed": removed_entries, "remaining_pending_queries": remaining}, indent=2, ensure_ascii=False))
+        else:
+            for item in removed_entries:
+                if item["deleted_rows"]:
+                    print(f"ytsift: removed pending query {item['query']!r} ({item['deleted_rows']} row(s)).")
+                else:
+                    print(f"ytsift: pending query not found: {item['query']!r}.")
+        return 0
+
     if args.list_pending:
         pending = list_pending_queries(db_path=eff_db)
         if args.json:
@@ -231,7 +353,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if not query and not args.extra_queries and not (args.resume or args.resume_all):
-        parser.error("query is required unless -Q, --resume, --resume-all, --list-pending, or --list-trusted is specified")
+        parser.error("query is required unless -Q, --resume, --resume-all, --list-pending, --remove-pending, --list-trusted, or `worker` is specified")
+
+    if args.resume and query and query.isdigit():
+        query = _resolve_pending_target(query, list_pending_queries(db_path=eff_db))
 
     window_sec = None if args.window_sec <= 0 else args.window_sec
 
@@ -276,6 +401,7 @@ def main(argv: list[str] | None = None) -> int:
         payload = search_and_rank(
             query=query,
             queries=args.extra_queries or None,
+            topic=args.topic,
             max_results=max(1, args.max_results),
             top_k=max(1, args.top_k),
             max_concurrency=1,
@@ -283,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             fetch_gap_min=max(0.0, args.fetch_gap_min),
             fetch_gap_max=max(max(0.0, args.fetch_gap_min), args.fetch_gap_max),
             fetch_all=args.fetch_all,
+            queue_only=args.queue_only,
+            cache_only=args.cache_only,
             resume=args.resume,
             early_exit_hits=args.early_exit,
             window_sec=window_sec,
@@ -315,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _print_human(payload)
 
+    if args.queue_only:
+        return 0 if (payload.get("needs_search") or payload.get("pending_count", 0) > 0 or payload.get("candidates_searched", 0) > 0 or payload.get("results")) else 1
     return 0 if payload.get("results") else 1
 
 

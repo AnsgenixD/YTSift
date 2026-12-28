@@ -20,6 +20,7 @@ DB_PATH = os.environ.get(
     str(Path.home() / ".cache" / "ytsift" / "transcripts.db"),
 )
 DEFAULT_NON_EN_SKIP_TTL_SEC = float(os.environ.get("YTSIFT_NON_EN_TTL_SEC", str(30 * 86400)))
+NEEDS_SEARCH_VIDEO_ID = "__needs_search__"
 
 
 def init_db(db_path: str = DB_PATH) -> None:
@@ -34,6 +35,7 @@ def init_db(db_path: str = DB_PATH) -> None:
                 video_id TEXT PRIMARY KEY,
                 title TEXT,
                 channel TEXT,
+                duration INTEGER,
                 views INTEGER,
                 timestamp INTEGER,
                 lang TEXT,
@@ -46,6 +48,25 @@ def init_db(db_path: str = DB_PATH) -> None:
             conn.execute("ALTER TABLE transcripts ADD COLUMN lang TEXT")
         if "channel" not in cols:
             conn.execute("ALTER TABLE transcripts ADD COLUMN channel TEXT")
+        if "duration" not in cols:
+            conn.execute("ALTER TABLE transcripts ADD COLUMN duration INTEGER")
+
+        # Backfill missing durations from cached transcript timestamps (fast no-op once populated)
+        missing_dur = conn.execute(
+            "SELECT video_id, transcript_json FROM transcripts "
+            "WHERE duration IS NULL AND transcript_json IS NOT NULL AND length(transcript_json) > 2"
+        ).fetchall()
+        if missing_dur:
+            updates = []
+            for vid_id, tr_json in missing_dur:
+                try:
+                    est = _estimate_duration_from_transcript(json.loads(tr_json))
+                except Exception:
+                    est = None
+                if est is not None:
+                    updates.append((est, vid_id))
+            if updates:
+                conn.executemany("UPDATE transcripts SET duration = ? WHERE video_id = ?", updates)
 
         chunk_cols = {row[1] for row in conn.execute("PRAGMA table_info(transcript_chunks)")}
         if chunk_cols and "lang" not in chunk_cols:
@@ -76,8 +97,8 @@ def init_db(db_path: str = DB_PATH) -> None:
             )
             """
         )
-        # Tracks candidate videos for incomplete / throttled queries so `--resume` can
-        # finish fetching pending candidates after cooldown without re-searching YouTube.
+        # Tracks candidate videos for incomplete / throttled queries so `--resume` and
+        # `ytsift worker` can finish pending candidates without re-searching YouTube.
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS pending_fetches (
@@ -89,6 +110,7 @@ def init_db(db_path: str = DB_PATH) -> None:
                 min_views INTEGER NOT NULL DEFAULT 0,
                 updated_at REAL NOT NULL,
                 queries_json TEXT,
+                requested_at REAL,
                 PRIMARY KEY (query, video_id)
             )
             """
@@ -96,6 +118,9 @@ def init_db(db_path: str = DB_PATH) -> None:
         pf_cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_fetches)")}
         if "queries_json" not in pf_cols:
             conn.execute("ALTER TABLE pending_fetches ADD COLUMN queries_json TEXT")
+        if "requested_at" not in pf_cols:
+            conn.execute("ALTER TABLE pending_fetches ADD COLUMN requested_at REAL")
+            conn.execute("UPDATE pending_fetches SET requested_at = updated_at WHERE requested_at IS NULL")
         # Caches non-English / auto-dubbed track detections with an explicit TTL so repeat
         # English searches don't re-hit YouTube, while `--all-langs` bypasses this table.
         conn.execute(
@@ -151,6 +176,72 @@ def get_cached_non_english_skip(
         return str(detected_lang)
 
 
+def save_needs_search_query(
+    query: str,
+    queries: list[str] | None = None,
+    lang: str | None = "en",
+    min_views: int = 0,
+    max_results: int = 12,
+    topic: str | None = None,
+    trusted_channels: list[str] | None = None,
+    requested_at: float | None = None,
+    db_path: str = DB_PATH,
+) -> None:
+    """Persist a user-requested query that obtained 0 search results (e.g. during cooldown)
+    as `status='needs_search'` with all its phrasings so `--resume` or `worker` can search it later."""
+    clean_q = (query or "").strip()
+    if not clean_q:
+        return
+    init_db(db_path)
+    now = time.time()
+    req_ts = now if requested_at is None else float(requested_at)
+    q_list = [q for q in (queries or []) if str(q).strip()] or [clean_q]
+    q_json = json.dumps(q_list, ensure_ascii=False)
+    meta = {
+        "id": NEEDS_SEARCH_VIDEO_ID,
+        "needs_search": True,
+        "max_results": int(max_results),
+        "topic": topic,
+        "trusted_channels": list(trusted_channels or []),
+        "requested_at": req_ts,
+    }
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO pending_fetches
+                (query, video_id, status, metadata_json, lang, min_views, updated_at, queries_json, requested_at)
+            VALUES (?, ?, 'needs_search', ?, ?, ?, ?, ?, ?)
+            """,
+            (clean_q, NEEDS_SEARCH_VIDEO_ID, json.dumps(meta, ensure_ascii=False), lang, int(min_views), now, q_json, req_ts),
+        )
+
+
+def load_needs_search_meta(query: str, db_path: str = DB_PATH) -> dict | None:
+    """Return saved search options if `query` currently has a `needs_search` entry, else None."""
+    if not query:
+        return None
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = conn.execute(
+            """
+            SELECT metadata_json, lang, min_views, COALESCE(requested_at, updated_at)
+            FROM pending_fetches
+            WHERE query = ? AND status = 'needs_search'
+            LIMIT 1
+            """,
+            (query,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        meta = json.loads(row[0])
+    except ValueError:
+        meta = {}
+    meta["lang"] = row[1]
+    meta["min_views"] = int(row[2] or 0)
+    meta["requested_at"] = float(row[3])
+    return meta
+
+
 def save_query_candidates_state(
     query: str,
     done_videos: list[dict],
@@ -158,10 +249,12 @@ def save_query_candidates_state(
     lang: str | None = "en",
     min_views: int = 0,
     queries: list[str] | None = None,
+    requested_at: float | None = None,
     db_path: str = DB_PATH,
 ) -> None:
     """Persist done & pending candidates and all search phrasings for `query`; clears if none pending."""
     now = time.time()
+    req_ts = now if requested_at is None else float(requested_at)
     meta_keys = ("id", "title", "description", "channel", "duration", "views", "upload_date", "matched_queries")
     q_list = [q for q in (queries or []) if str(q).strip()] or ([query] if query else [])
     q_json = json.dumps(q_list, ensure_ascii=False)
@@ -169,19 +262,24 @@ def save_query_candidates_state(
         if not pending_videos:
             conn.execute("DELETE FROM pending_fetches WHERE query = ?", (query,))
             return
+        # Clear any `needs_search` sentinel now that real candidate videos exist
+        conn.execute(
+            "DELETE FROM pending_fetches WHERE query = ? AND video_id = ?",
+            (query, NEEDS_SEARCH_VIDEO_ID),
+        )
         rows = []
         for status, group in (("done", done_videos), ("pending", pending_videos)):
             for v in group:
                 vid = v.get("id")
-                if not vid:
+                if not vid or vid == NEEDS_SEARCH_VIDEO_ID:
                     continue
                 slim = {k: v.get(k) for k in meta_keys}
-                rows.append((query, vid, status, json.dumps(slim), lang, int(min_views), now, q_json))
+                rows.append((query, vid, status, json.dumps(slim), lang, int(min_views), now, q_json, req_ts))
         conn.executemany(
             """
             INSERT OR REPLACE INTO pending_fetches
-                (query, video_id, status, metadata_json, lang, min_views, updated_at, queries_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (query, video_id, status, metadata_json, lang, min_views, updated_at, queries_json, requested_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
@@ -227,8 +325,8 @@ def load_query_candidates_state(
             row = conn.execute(
                 """
                 SELECT query FROM pending_fetches
-                WHERE status = 'pending'
-                ORDER BY updated_at DESC
+                WHERE status IN ('pending', 'needs_search')
+                ORDER BY COALESCE(requested_at, updated_at) DESC, updated_at DESC
                 LIMIT 1
                 """
             ).fetchone()
@@ -254,6 +352,8 @@ def load_query_candidates_state(
     saved_lang = rows[0][2]
     saved_min_views = int(rows[0][3] or 0)
     for status, mjson, _, _ in rows:
+        if status == "needs_search":
+            continue
         meta = json.loads(mjson)
         if status == "pending":
             pending_vids.append(meta)
@@ -263,24 +363,26 @@ def load_query_candidates_state(
 
 
 def list_pending_queries(db_path: str = DB_PATH) -> list[dict]:
-    """Return every saved query that still has >=1 pending candidate, oldest-updated first."""
+    """Return every saved query that still has pending candidates or needs search, newest first."""
     init_db(db_path)
     with closing(sqlite3.connect(db_path)) as conn:
         rows = conn.execute(
             """
             SELECT
                 query,
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-                SUM(CASE WHEN status != 'pending' THEN 1 ELSE 0 END) AS done_count,
+                SUM(CASE WHEN status IN ('pending', 'needs_search') THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_count,
                 COUNT(*) AS total_count,
                 MAX(lang) AS lang,
                 MAX(min_views) AS min_views,
                 MAX(updated_at) AS updated_at,
-                MAX(queries_json) AS queries_json
+                MAX(queries_json) AS queries_json,
+                MAX(COALESCE(requested_at, updated_at)) AS requested_at,
+                SUM(CASE WHEN status = 'needs_search' THEN 1 ELSE 0 END) AS needs_search_cnt
             FROM pending_fetches
             GROUP BY query
-            HAVING SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) > 0
-            ORDER BY MAX(updated_at) ASC
+            HAVING SUM(CASE WHEN status IN ('pending', 'needs_search') THEN 1 ELSE 0 END) > 0
+            ORDER BY MAX(COALESCE(requested_at, updated_at)) DESC, MAX(updated_at) DESC
             """
         ).fetchall()
     out: list[dict] = []
@@ -303,12 +405,78 @@ def list_pending_queries(db_path: str = DB_PATH) -> list[dict]:
                 "pending_count": int(r[1]),
                 "done_count": int(r[2]),
                 "total_count": int(r[3]),
+                "needs_search": bool(r[9]),
                 "lang": r[4],
                 "min_views": int(r[5] or 0),
                 "updated_at": float(r[6]),
+                "requested_at": float(r[8]),
             }
         )
     return out
+
+
+def remove_pending_query(query: str, db_path: str = DB_PATH) -> int:
+    """Delete all `pending_fetches` rows for one query (keeps cached transcripts intact)."""
+    init_db(db_path)
+    target = (query or "").strip()
+    if not target:
+        return 0
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        cur = conn.execute("DELETE FROM pending_fetches WHERE query = ?", (target,))
+        return int(cur.rowcount or 0)
+
+
+def get_next_pending_candidate(
+    db_path: str = DB_PATH,
+    exclude: set[tuple[str, str]] | None = None,
+) -> tuple[str, dict, str | None] | None:
+    """Return `(query, video_meta, lang)` for the highest-priority pending item (newest topic first).
+
+    Includes user-saved `needs_search` entries (`video_meta["needs_search"] == True`) so the
+    worker can run the deferred search after cooldown without ever inventing queries.
+    """
+    init_db(db_path)
+    skip = exclude or set()
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            """
+            SELECT query, video_id, status, metadata_json, lang, COALESCE(requested_at, updated_at)
+            FROM pending_fetches
+            WHERE status IN ('pending', 'needs_search')
+            ORDER BY COALESCE(requested_at, updated_at) DESC, rowid ASC
+            """
+        ).fetchall()
+    for q_name, vid_id, status, mjson, q_lang, req_ts in rows:
+        if (q_name, vid_id) in skip:
+            continue
+        meta = json.loads(mjson)
+        if status == "needs_search":
+            meta["id"] = NEEDS_SEARCH_VIDEO_ID
+            meta["needs_search"] = True
+            meta["requested_at"] = float(req_ts)
+        return str(q_name), meta, q_lang
+    return None
+
+
+def mark_pending_video_done(query: str, video_id: str, db_path: str = DB_PATH) -> int:
+    """Mark one video `done` without altering `requested_at`; clears query when 0 pending remain.
+
+    Returns the remaining pending count for `query`.
+    """
+    init_db(db_path)
+    now = time.time()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "UPDATE pending_fetches SET status = 'done', updated_at = ? WHERE query = ? AND video_id = ?",
+            (now, query, video_id),
+        )
+        rem = conn.execute(
+            "SELECT COUNT(*) FROM pending_fetches WHERE query = ? AND status = 'pending'",
+            (query,),
+        ).fetchone()[0]
+        if rem == 0:
+            conn.execute("DELETE FROM pending_fetches WHERE query = ?", (query,))
+        return int(rem)
 
 
 def record_and_find_channel_templates(
@@ -375,16 +543,34 @@ def get_cached_transcript(video_id: str, db_path: str = DB_PATH) -> tuple[list[d
     return None
 
 
+def _estimate_duration_from_transcript(transcript: list[dict] | None) -> int | None:
+    """Estimate video duration in seconds from the last transcript snippet when metadata omits it."""
+    if not transcript:
+        return None
+    ends = [
+        float(s["start"]) + max(0.0, float(s.get("duration") or 0.0))
+        for s in transcript
+        if isinstance(s, dict) and isinstance(s.get("start"), (int, float))
+    ]
+    if not ends:
+        return None
+    est = int(round(max(ends)))
+    return est if est > 0 else None
+
+
 def save_cached_transcript(
     video: dict,
     transcript: list[dict],
     lang: str = "unknown",
     db_path: str = DB_PATH,
 ) -> None:
+    raw_dur = video.get("duration")
+    dur = int(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else _estimate_duration_from_transcript(transcript)
     params = (
         video["id"],
         video.get("title"),
         video.get("channel") or None,
+        dur,
         video.get("views"),
         video.get("upload_date"),
         lang,
@@ -395,23 +581,26 @@ def save_cached_transcript(
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             """
-            INSERT OR REPLACE INTO transcripts (video_id, title, channel, views, timestamp, lang, transcript_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO transcripts (video_id, title, channel, duration, views, timestamp, lang, transcript_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             params,
         )
 
 
 def update_video_metadata(video: dict, db_path: str = DB_PATH) -> None:
-    """Keep title/channel/views fresh on cache hits since views & channel drive ranking."""
+    """Keep title/channel/duration/views fresh on cache hits without wiping known values."""
+    raw_dur = video.get("duration")
+    dur = int(raw_dur) if isinstance(raw_dur, (int, float)) and raw_dur > 0 else None
     with closing(sqlite3.connect(db_path)) as conn, conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute(
             "UPDATE transcripts SET title = ?, channel = COALESCE(NULLIF(?, ''), channel), "
+            "duration = COALESCE(?, duration), "
             "views = ?, timestamp = COALESCE(?, timestamp) "
             "WHERE video_id = ?",
-            (video.get("title"), video.get("channel") or "", video.get("views"), video.get("upload_date"), video["id"]),
+            (video.get("title"), video.get("channel") or "", dur, video.get("views"), video.get("upload_date"), video["id"]),
         )
 
 
@@ -421,10 +610,12 @@ def find_cached_trusted_videos(
     lang: str | None = "en",
     db_path: str = DB_PATH,
     limit: int = 20,
+    query: str = "",
 ) -> list[dict]:
-    """Find locally cached videos from trusted channels whose transcripts match `fts_query`."""
+    """Find locally cached videos from trusted channels that genuinely match the topic."""
     if not fts_query or not trusted_channels:
         return []
+    from .rank import passes_topic_relevance
     from .trusted import is_trusted_channel
 
     where_clauses = ["transcript_chunks MATCH ?", "t.channel IS NOT NULL", "t.channel != ''"]
@@ -437,7 +628,7 @@ def find_cached_trusted_videos(
         params.append(f"{lang}%")
 
     sql = f"""
-        SELECT DISTINCT t.video_id, t.title, t.channel, t.views, t.timestamp, t.lang
+        SELECT DISTINCT t.video_id, t.title, t.channel, t.duration, t.views, t.timestamp, t.lang, t.transcript_json
         FROM transcript_chunks AS c
         JOIN transcripts AS t ON t.video_id = c.video_id
         WHERE {" AND ".join(where_clauses)}
@@ -453,26 +644,38 @@ def find_cached_trusted_videos(
 
     found: list[dict] = []
     seen: set[str] = set()
-    for vid, title, channel, views, ts, v_lang in rows:
+    for vid, title, channel, duration, views, ts, v_lang, tr_json in rows:
         if vid in seen:
             continue
-        if is_trusted_channel(channel, trusted_channels):
-            seen.add(vid)
-            found.append(
-                {
-                    "id": vid,
-                    "title": title or "",
-                    "description": "",
-                    "channel": channel or "",
-                    "duration": None,
-                    "views": views,
-                    "upload_date": ts,
-                    "lang": v_lang,
-                    "trusted_channel": True,
-                }
-            )
-            if len(found) >= limit:
-                break
+        if not is_trusted_channel(channel, trusted_channels):
+            continue
+        tr_text = ""
+        if query and tr_json:
+            try:
+                tr_list = json.loads(tr_json)
+                tr_text = " ".join((s.get("text") or "") for s in tr_list if isinstance(s, dict))
+                if duration is None:
+                    duration = _estimate_duration_from_transcript(tr_list)
+            except Exception:
+                pass
+        if query and not passes_topic_relevance(query, title or "", transcript_text=tr_text):
+            continue
+        seen.add(vid)
+        found.append(
+            {
+                "id": vid,
+                "title": title or "",
+                "description": "",
+                "channel": channel or "",
+                "duration": duration,
+                "views": views,
+                "upload_date": ts,
+                "lang": v_lang,
+                "trusted_channel": True,
+            }
+        )
+        if len(found) >= limit:
+            break
     return found
 
 
@@ -544,7 +747,11 @@ _SAMPLE_STOPWORDS = {
     "into", "been", "were", "some", "than", "other", "going", "know", "okay", "right",
     "want", "make", "take", "come", "look", "need", "good", "well", "yeah", "actually",
     "really", "thing", "things", "video", "today", "everyone", "welcome", "hello",
+    # Common Hindi function words
+    "के", "का", "की", "में", "है", "हैं", "को", "से", "पर", "और", "यह", "एक",
+    "कर", "कैसे", "क्या", "इस", "उस", "भी", "तो", "ही", "ने", "था", "थे", "थी",
 }
+_SAMPLE_TOKEN_RE = re.compile(r"(?:[^\W_]|[\u0900-\u097F\u0980-\u0DFF])+", re.UNICODE)
 
 
 def _select_teaching_late_window(
@@ -559,10 +766,10 @@ def _select_teaching_late_window(
 ) -> tuple[float, float]:
     """Pick a 1-minute late window from the teaching portion via vocabulary coherence.
 
-    Compares candidate late windows (68%–86% of span, stopping before final outro tail)
+    Compares candidate late windows (68%–85% of span, stopping before final outro tail)
     against the lecture's own core teaching vocabulary (`title + query + 15%..68% body`)
     so sponsor reads, book/course plugs, and channel outros drop out structurally
-    without hardcoded ad-phrase blocklists.
+    without hardcoded ad-phrase blocklists. Works for both Latin and Devanagari/Indic text.
     """
     # Build weighted core teaching vocabulary from title, query, and core body (15%..68%)
     core_lo = t0 + span * 0.15
@@ -571,16 +778,16 @@ def _select_teaching_late_window(
     for s in valid:
         st = float(s["start"])
         if core_lo <= st <= core_hi:
-            for tok in re.findall(r"[a-z0-9]{3,}", (s.get("text") or "").lower()):
-                if tok not in _SAMPLE_STOPWORDS:
+            for tok in _SAMPLE_TOKEN_RE.findall((s.get("text") or "").lower()):
+                if len(tok) >= 3 and tok not in _SAMPLE_STOPWORDS:
                     body_counts[tok] = body_counts.get(tok, 0) + 1
 
     core_vocab: dict[str, float] = {tok: 1.0 for tok, cnt in body_counts.items() if cnt >= 2}
-    for tok in re.findall(r"[a-z0-9]{2,}", (title or "").lower()):
-        if tok not in _SAMPLE_STOPWORDS:
+    for tok in _SAMPLE_TOKEN_RE.findall((title or "").lower()):
+        if len(tok) >= 2 and tok not in _SAMPLE_STOPWORDS:
             core_vocab[tok] = max(core_vocab.get(tok, 0.0), 2.5)
-    for tok in re.findall(r"[a-z0-9]{2,}", (query or "").lower()):
-        if tok not in _SAMPLE_STOPWORDS:
+    for tok in _SAMPLE_TOKEN_RE.findall((query or "").lower()):
+        if len(tok) >= 2 and tok not in _SAMPLE_STOPWORDS:
             core_vocab[tok] = max(core_vocab.get(tok, 0.0), 3.0)
 
     # Candidate late anchors inside the late teaching portion (~68%–85% of span on >=5m videos),
@@ -609,7 +816,10 @@ def _select_teaching_late_window(
         return chosen[0], chosen[1]
 
     def _window_coherence(snips: list[dict]) -> float:
-        toks = re.findall(r"[a-z0-9]{2,}", " ".join((s.get("text") or "").lower() for s in snips))
+        toks = [
+            t for t in _SAMPLE_TOKEN_RE.findall(" ".join((s.get("text") or "").lower() for s in snips))
+            if len(t) >= 2
+        ]
         if not toks:
             return 0.0
         weighted_hits = sum(core_vocab.get(t, 0.0) for t in toks)

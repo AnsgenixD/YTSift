@@ -21,7 +21,89 @@ STOPWORDS = {
     "a", "an", "the", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are",
     "was", "be", "it", "this", "that", "what", "whats", "how", "why", "do", "does",
     "i", "me", "my", "you", "s", "about", "video", "videos", "explain", "explained",
+    # Common Hindi stopwords so Devanagari FTS5 queries don't match filler words
+    "के", "का", "की", "में", "है", "हैं", "को", "से", "पर", "और", "यह", "एक",
+    "कर", "कैसे", "क्या", "इस", "उस", "भी", "तो", "ही", "ने", "था", "थे", "थी",
+    "होता", "होती", "होते", "करते", "करना",
 }
+
+# Unicode-aware word tokenizer that preserves Devanagari & Indic combining marks (matras)
+# instead of splitting words at combining marks like Python's `\w+` does.
+_WORD_TOKEN_RE = re.compile(r"(?:[^\W_]|[\u0900-\u097F\u0980-\u0DFF])+", re.UNICODE)
+
+_TOPIC_FILLER_WORDS = {
+    "tutorial", "lecture", "lectures", "course", "explained", "explanation", "introduction",
+    "intro", "basics", "basic", "beginner", "beginners", "guide", "walkthrough", "overview",
+    "operations", "operation", "instructions", "instruction", "concepts", "concept", "notes",
+    "full", "complete", "detailed", "detail", "part", "series", "class", "classes", "hindi",
+    "english", "hinglish", "exam", "revision", "easy", "simple", "best", "understanding",
+    "understand", "learn", "learning", "working", "example", "examples", "question", "questions",
+}
+
+# Broad umbrella terms that alone never prove a video matches a specific topic.
+_GENERIC_TOPIC_WORDS = _TOPIC_FILLER_WORDS | {
+    "data", "structure", "structures", "dsa", "algorithm", "algorithms", "system", "systems",
+    "computer", "science", "engineering", "programming", "code", "coding", "software",
+    "hardware", "topic", "topics", "theory", "design", "implementation", "implement",
+    "work", "works", "function", "functions", "method", "methods", "type", "types",
+    "fundamental", "fundamentals", "summary", "lesson", "video", "one", "shot", "problem",
+    "problems", "interview", "language", "using", "used", "use", "make", "time", "space",
+    "run", "dry", "vs", "versus", "difference", "differences", "comparison", "compare",
+    # Hindi umbrella terms
+    "डेटा", "स्ट्रक्चर", "एल्गोरिदम", "वीडियो", "कांसेप्ट", "इंप्लीमेंटेशन",
+    "ऑपरेशन", "ऑपरेशंस", "इंस्ट्रक्शन", "उदाहरण", "ट्यूटोरियल", "लेक्चर",
+    "हिंदी", "इंग्लिश", "प्रोग्रामिंग", "कंप्यूटर", "सिस्टम",
+}
+
+# Cross-script English <-> Devanagari (Hindi YouTube ASR) concept equivalence groups.
+# Allows English queries to match Devanagari transcripts (and vice versa) and bridges
+# common Hindi ASR variants (e.g. `लिंक्ड` vs `लिंक`, `स्टैक` vs `स्टेक`).
+_CROSS_SCRIPT_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("stack", "stacks", "स्टैक", "स्टेक"),
+    ("queue", "queues", "क्यू", "क्यूज"),
+    ("linked", "link", "लिंक्ड", "लिंक"),
+    ("list", "lists", "लिस्ट"),
+    ("circular", "सर्कुलर"),
+    ("singly", "single", "सिंगल", "सिंगली"),
+    ("doubly", "double", "डबल", "डबली"),
+    ("array", "arrays", "एरे", "ऐरे", "अरे"),
+    ("tree", "trees", "ट्री"),
+    ("binary", "बाइनरी"),
+    ("graph", "graphs", "ग्राफ"),
+    ("heap", "heaps", "हीप"),
+    ("hash", "hashing", "हैश", "हैशिंग"),
+    ("node", "nodes", "नोड", "नोड्स"),
+    ("pointer", "pointers", "पॉइंटर", "पॉइंटर्स"),
+    ("push", "पुश"),
+    ("pop", "पॉप"),
+    ("insert", "insertion", "इंसर्ट", "इंसर्शन"),
+    ("delete", "deletion", "डिलीट", "डिलीशन"),
+    ("search", "searching", "सर्च", "सर्चिंग"),
+    ("sort", "sorting", "सॉर्ट", "सॉर्टिंग"),
+    ("recursion", "recursive", "रिकर्शन"),
+    ("interrupt", "interrupts", "इंटरप्ट", "इंटरप्ट्स"),
+    ("register", "registers", "रजिस्टर", "रजिस्टर्स"),
+    ("segment", "segmentation", "सेगमेंट", "सेगमेंटेशन"),
+    ("memory", "मेमोरी"),
+    ("microprocessor", "माइक्रोप्रोसेसर"),
+    ("microcontroller", "माइक्रोकंट्रोलर"),
+    ("timer", "timers", "टाइमर", "टाइमर्स"),
+    ("counter", "counters", "काउंटर", "काउंटर्स"),
+    ("serial", "सीरियल"),
+    ("paging", "पेजिंग"),
+    ("cache", "कैश"),
+    ("process", "processes", "प्रोसेस"),
+    ("thread", "threads", "थ्रेड"),
+    ("deadlock", "डेडलॉक"),
+    ("database", "डेटाबेस"),
+    ("normalization", "नॉर्मलाइजेशन"),
+)
+
+_TOKEN_TO_CROSS_GROUP: dict[str, set[str]] = {}
+for _grp in _CROSS_SCRIPT_GROUPS:
+    _gset = set(_grp)
+    for _term in _grp:
+        _TOKEN_TO_CROSS_GROUP[_term] = _gset
 
 # Closed ISO-639 language-name set (used purely as a pre-fetch/metadata optimization
 # when the user's query did not ask for that language — never ad-hoc phrase blacklists).
@@ -220,15 +302,152 @@ def is_version_mismatch(
 
 
 def query_tokens(query: str) -> list[str]:
-    all_tokens = list(dict.fromkeys(re.findall(r"\w+", query.lower(), flags=re.UNICODE)))
+    all_tokens = list(dict.fromkeys(_WORD_TOKEN_RE.findall((query or "").lower())))
     tokens = [t for t in all_tokens if len(t) > 1 and t not in STOPWORDS]
     return tokens or all_tokens
 
 
-def build_fts5_or_query(query: str) -> str:
+def short_topic_query(query: str, max_terms: int = 3) -> str:
+    """Derive a concise 2-3 word topic name for targeted trusted-channel searches.
+
+    Preserves processor/version identifiers first and drops verbose filler words
+    (`tutorial`, `explained`, `operations`, `instructions`, etc.) so YouTube channel
+    searches aren't over-constrained.
+    """
+    toks = query_tokens(query)
+    if not toks:
+        return (query or "").strip()
+    q_models, _ = extract_version_identifiers(query)
+    priority: list[str] = []
+    core: list[str] = []
+    for t in toks:
+        if t in q_models or any(_models_compatible(m, t) for m in q_models):
+            priority.append(t)
+        elif t not in _TOPIC_FILLER_WORDS:
+            core.append(t)
+    chosen = (priority + core)[: max(1, max_terms)]
+    if not chosen:
+        chosen = toks[: max(1, max_terms)]
+    return " ".join(chosen)
+
+
+def expand_cross_script_tokens(tokens: list[str]) -> list[str]:
+    """Expand English/Devanagari tokens with their cross-script ASR equivalents."""
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            expanded.append(t)
+        grp = _TOKEN_TO_CROSS_GROUP.get(t)
+        if grp:
+            for alt in sorted(grp):
+                if alt not in seen:
+                    seen.add(alt)
+                    expanded.append(alt)
+    return expanded
+
+
+def _extract_topic_groups(query: str) -> tuple[list[set[str]], bool]:
+    """Return `(concept_groups, had_specific_terms)` for topic relevance filtering."""
+    tokens = query_tokens(query)
+    if not tokens:
+        return [], False
+    specific = [t for t in tokens if t not in _GENERIC_TOPIC_WORDS]
+    had_specific = bool(specific)
+    chosen = specific if had_specific else tokens
+
+    groups: list[set[str]] = []
+    for t in chosen:
+        g = set(_TOKEN_TO_CROSS_GROUP.get(t, {t}))
+        g.add(t)
+        merged = False
+        for existing in groups:
+            if existing & g:
+                existing.update(g)
+                merged = True
+                break
+        if not merged:
+            groups.append(g)
+    return groups, had_specific
+
+
+def _alias_count(alias: str, token_counts: dict[str, int]) -> int:
+    total = token_counts.get(alias, 0)
+    if total > 0:
+        return total
+    # Simple Latin stem/plural tolerance (e.g. `interrupt` <-> `interrupts`, `linked` <-> `link`)
+    if alias.isascii() and len(alias) >= 4:
+        for tok, cnt in token_counts.items():
+            if tok.startswith(alias) or (len(tok) >= 4 and alias.startswith(tok) and abs(len(tok) - len(alias)) <= 2):
+                total += cnt
+    return total
+
+
+def passes_topic_relevance(
+    query: str,
+    title: str,
+    transcript_text: str = "",
+    matched_snippet: str = "",
+) -> bool:
+    """Reject weak matches that only hit generic words (e.g. 'data' or 'structure').
+
+    Supports cross-script English <-> Devanagari Hindi matching so Hindi lectures
+    (e.g. 'सर्कुलर क्यू', 'लिंक लिस्ट') pass on English or Hindi topic queries.
+    """
+    groups, had_specific = _extract_topic_groups(query)
+    if not groups:
+        return True
+
+    title_counts: dict[str, int] = {}
+    for tok in _WORD_TOKEN_RE.findall((title or "").lower()):
+        title_counts[tok] = title_counts.get(tok, 0) + 1
+
+    body_counts: dict[str, int] = dict(title_counts)
+    for tok in _WORD_TOKEN_RE.findall(f"{matched_snippet or ''} {transcript_text or ''}".lower()):
+        body_counts[tok] = body_counts.get(tok, 0) + 1
+
+    matched_groups = 0
+    strong_title_and_body = False
+    max_single_body_hits = 0
+
+    for g in groups:
+        t_hits = sum(_alias_count(a, title_counts) for a in g)
+        b_hits = sum(_alias_count(a, body_counts) for a in g)
+        if b_hits > 0:
+            matched_groups += 1
+            max_single_body_hits = max(max_single_body_hits, b_hits)
+            if t_hits > 0 and (b_hits - t_hits) >= 4:
+                strong_title_and_body = True
+
+    if matched_groups == 0:
+        return False
+
+    if not had_specific:
+        # Query had only generic terms (e.g. "data structures"): require >=2 distinct terms
+        return matched_groups >= min(2, len(groups))
+
+    if len(groups) == 1:
+        # Single specific term: require either title match or >=2 body mentions
+        g0 = groups[0]
+        t_hits = sum(_alias_count(a, title_counts) for a in g0)
+        return t_hits > 0 or max_single_body_hits >= 2
+
+    if len(groups) == 2:
+        # Tight 2-term topic (e.g. "linked list", "circular queue"): require BOTH meaningful concepts
+        return matched_groups >= 2
+
+    # 3+ specific concepts (e.g. multi-phrasing or "stack queue linked list"):
+    # require >=2 distinct specific concepts, OR 1 concept strongly in title + >=4 transcript mentions
+    return matched_groups >= 2 or strong_title_and_body
+
+
+def build_fts5_or_query(query: str, expand_hindi: bool = False) -> str:
     tokens = query_tokens(query)
     if not tokens:
         return ""
+    if expand_hindi:
+        tokens = expand_cross_script_tokens(tokens)
     return " OR ".join(f'"{t}"' for t in tokens)
 
 
@@ -291,7 +510,8 @@ def search_transcript_chunks(
     lang: str | None = "en",
     video_ids: list[str] | None = None,
 ) -> list[dict]:
-    fts_query = build_fts5_or_query(query)
+    expand_hindi = lang != "en"
+    fts_query = build_fts5_or_query(query, expand_hindi=expand_hindi)
     if not fts_query:
         return []
 
@@ -318,6 +538,8 @@ def search_transcript_chunks(
             c.video_id,
             c.lang,
             t.title,
+            t.channel,
+            t.duration,
             t.views,
             t.timestamp,
             c.start_sec,
@@ -337,7 +559,101 @@ def search_transcript_chunks(
         except sqlite3.OperationalError as exc:
             print(f"FTS5 search error: {exc}", file=sys.stderr)
             return []
-    return [dict(r) for r in rows]
+        results = [dict(r) for r in rows]
+
+        # When non-English transcripts are included (`--all-langs`), run a dedicated
+        # non-English FTS5 pass so abundant English chunks cannot crowd Hindi/Devanagari
+        # chunks out of the `LIMIT` window, then fall back to English-title matching for
+        # any remaining non-English videos whose terms aren't in the cross-script glossary.
+        if expand_hindi:
+            if lang is None:
+                hi_where = [
+                    "transcript_chunks MATCH ?",
+                    "c.lang NOT LIKE 'en%'",
+                    "c.lang NOT LIKE 'sub:en%'",
+                    "c.lang NOT LIKE 'dub:en%'",
+                ]
+                hi_params: list[object] = [fts_query]
+                if video_ids:
+                    placeholders = ",".join("?" for _ in video_ids)
+                    hi_where.append(f"c.video_id IN ({placeholders})")
+                    hi_params.extend(video_ids)
+                hi_params.append(max(limit * 4, 1000))
+                hi_sql = f"""
+                    SELECT
+                        c.video_id,
+                        c.lang,
+                        t.title,
+                        t.channel,
+                        t.duration,
+                        t.views,
+                        t.timestamp,
+                        c.start_sec,
+                        c.end_sec,
+                        -bm25(transcript_chunks) AS bm25_score,
+                        snippet(transcript_chunks, 0, '[', ']', '...', 14) AS matched_snippet
+                    FROM transcript_chunks AS c
+                    JOIN transcripts AS t ON t.video_id = c.video_id
+                    WHERE {" AND ".join(hi_where)}
+                    ORDER BY bm25(transcript_chunks) ASC
+                    LIMIT ?
+                """
+                try:
+                    hi_rows = conn.execute(hi_sql, hi_params).fetchall()
+                    existing_keys = {(r["video_id"], r["start_sec"]) for r in results}
+                    for hr in hi_rows:
+                        d = dict(hr)
+                        if (d["video_id"], d["start_sec"]) not in existing_keys:
+                            results.append(d)
+                            existing_keys.add((d["video_id"], d["start_sec"]))
+                except sqlite3.OperationalError:
+                    pass
+
+            seen_vids = {r["video_id"] for r in results}
+            t_where = ["t.lang != 'en'", "t.lang != 'none'", "t.transcript_json IS NOT NULL", "length(t.transcript_json) > 2"]
+            t_params: list[object] = []
+            if lang is not None:
+                t_where.append("t.lang LIKE ?")
+                t_params.append(f"{lang}%")
+            if video_ids:
+                placeholders = ",".join("?" for _ in video_ids)
+                t_where.append(f"t.video_id IN ({placeholders})")
+                t_params.extend(video_ids)
+            title_rows = conn.execute(
+                f"SELECT video_id, lang, title, channel, duration, views, timestamp FROM transcripts AS t WHERE {' AND '.join(t_where)}",
+                t_params,
+            ).fetchall()
+            groups, _ = _extract_topic_groups(query)
+            for tr in title_rows:
+                vid = tr["video_id"]
+                if vid in seen_vids or not groups:
+                    continue
+                t_counts: dict[str, int] = {}
+                for tok in _WORD_TOKEN_RE.findall((tr["title"] or "").lower()):
+                    t_counts[tok] = t_counts.get(tok, 0) + 1
+                t_hits = sum(1 for g in groups if any(_alias_count(a, t_counts) > 0 for a in g))
+                if t_hits >= min(2, len(groups)):
+                    first_ch = conn.execute(
+                        "SELECT start_sec, end_sec, substr(transcript, 1, 180) FROM transcript_chunks WHERE video_id = ? LIMIT 1",
+                        (vid,),
+                    ).fetchone()
+                    results.append(
+                        {
+                            "video_id": vid,
+                            "lang": tr["lang"],
+                            "title": tr["title"],
+                            "channel": tr["channel"],
+                            "duration": tr["duration"],
+                            "views": tr["views"],
+                            "timestamp": tr["timestamp"],
+                            "start_sec": float(first_ch[0]) if first_ch else 0.0,
+                            "end_sec": float(first_ch[1]) if first_ch else 0.0,
+                            "bm25_score": 6.0 * (t_hits / len(groups)),
+                            "matched_snippet": str(first_ch[2]) if first_ch else (tr["title"] or ""),
+                        }
+                    )
+                    seen_vids.add(vid)
+    return results
 
 
 def _clamp01(x: float) -> float:
